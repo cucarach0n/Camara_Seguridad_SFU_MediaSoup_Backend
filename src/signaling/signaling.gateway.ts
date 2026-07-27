@@ -102,6 +102,20 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       this.gatewaysDbService.marcarConectado(client.data.gatewayDbId, 1);
       this.gateways.set(client.id, { gatewayId: client.data.gatewayId, cameras: [] }); // cameras ya no se usa localmente, viene de BD
       this.broadcastCameras();
+
+      // Auto-reconectar streams de grabación tras un breve delay (por si fue una reconexión rápida)
+      setTimeout(async () => {
+        try {
+          const transList = await this.transmisionesService.getList(0, 'ADMIN');
+          const myCameras = transList.filter(t => t.tipo_origen === 'RTSP' && t.gateway?.identificador === client.data.gatewayId && Number(t.grabacion_activa) === 1);
+          for (const cam of myCameras) {
+            this.logger.log(`Auto-reanudando stream RTSP para cámara ${cam.id} por reconexión de Gateway`);
+            this.internalStartCameraStream(cam.id.toString()).catch(e => this.logger.error(`Error auto-reanudando cámara ${cam.id}: ${e.message}`));
+          }
+        } catch(e) {
+          this.logger.error(`Error en auto-reconexión de gateway: ${e.message}`);
+        }
+      }, 5000);
     }
   }
 

@@ -109,14 +109,18 @@ export class DvrUploaderService {
 
         // Crear el registro en la Base de Datos ya que el archivo está listo
         let grabacionId: number | null = null;
+        let realDirName = dir;
+        if (startDate) {
+          realDirName = `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, '0')}-${String(startDate.getDate()).padStart(2, '0')}`;
+        }
+
         if (userId) {
           try {
-            const fechaDir = path.basename(dirPath);
             const g = await this.grabacionesService.registrarInicio({
               user_id: userId,
               transmision_id: transmisionId,
               nombre_archivo: file,
-              ruta_archivo: fechaDir,
+              ruta_archivo: realDirName,
               creado_en: startDate,
             });
             grabacionId = g.id;
@@ -135,7 +139,7 @@ export class DvrUploaderService {
         }
 
         // Proceder a subir (opcional, si Drive está configurado)
-        const fileId = await this.googleDriveService.uploadFile(filePath, file, userId ? userId.toString() : 'NA', dir);
+        const fileId = await this.googleDriveService.uploadFile(filePath, file, userId ? userId.toString() : 'NA', realDirName);
 
         if (fileId && grabacionId) {
           try {
