@@ -168,8 +168,8 @@ export class RecordingService implements OnModuleDestroy {
         .inputOptions([
           '-protocol_whitelist', 'file,rtp,udp',
           '-rw_timeout', '10000000', // 10 seconds of tolerance for reconnects
-          '-analyzeduration', '5000000',
-          '-probesize', '5000000'
+          '-analyzeduration', '20000000',
+          '-probesize', '20000000'
         ])
       .outputOptions([
         '-map', '0:v?',

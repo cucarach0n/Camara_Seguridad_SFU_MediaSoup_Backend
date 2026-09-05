@@ -599,12 +599,22 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     // Iniciar grabación del servidor (Modo B)
     const recordingMode = process.env.RECORDING_MODE || 'A';
     if (recordingMode === 'B') {
-      this.recordingService.startRecording(
-        activeProducers, 
-        `rtsp-${cameraId}`, 
-        transmision.id, 
-        transmision.user_id
-      );
+      // Retrasar el arranque del grabador 5 segundos para asegurar que el Gateway
+      // ya conectó a la cámara y está enviando un flujo estable de fotogramas.
+      setTimeout(() => {
+        const stream = this.rtspStreams.get(cameraId);
+        if (stream) {
+          const producers: any[] = [stream.videoProducer];
+          if (stream.audioProducer) producers.push(stream.audioProducer);
+
+          this.recordingService.startRecording(
+            producers, 
+            `rtsp-${cameraId}`, 
+            transmision.id, 
+            transmision.user_id
+          ).catch(e => this.logger.error(`Error en inicio retrasado de DVR para ${cameraId}: ${e.message}`));
+        }
+      }, 5000);
     }
 
     // Notificar estado a todos
