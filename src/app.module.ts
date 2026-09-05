@@ -20,6 +20,7 @@ import { Usuario } from './usuarios/entities/usuario.entity';
 import { Gateway } from './gateways-db/entities/gateway.entity';
 import { Transmision } from './transmisiones/entities/transmision.entity';
 import { Grabacion } from './grabaciones/entities/grabacion.entity';
+import { Log } from './logs/entities/log.entity';
 
 // Nueva capa: módulos de autenticación y gobernanza
 import { AuthModule } from './auth/auth.module';
@@ -27,6 +28,7 @@ import { UsuariosModule } from './usuarios/usuarios.module';
 import { TransmisionesModule } from './transmisiones/transmisiones.module';
 import { GatewaysDbModule } from './gateways-db/gateways-db.module';
 import { GrabacionesModule } from './grabaciones/grabaciones.module';
+import { LogsModule } from './logs/logs.module';
 import { SeedService } from './seed/seed.service';
 
 @Module({
@@ -51,7 +53,7 @@ import { SeedService } from './seed/seed.service';
       username: process.env.DB_USER || 'root',
       password: process.env.DB_PASS || '',
       database: process.env.DB_NAME || 'SCSSOPORGRAM',
-      entities: [Usuario, Gateway, Transmision, Grabacion],
+      entities: [Usuario, Gateway, Transmision, Grabacion, Log],
       synchronize: false,
       timezone: 'local',
     }),
@@ -68,6 +70,7 @@ import { SeedService } from './seed/seed.service';
     GatewaysDbModule,
     GrabacionesModule,
     GoogleDriveModule,
+    LogsModule,
   ],
   controllers: [AppController],
   providers: [

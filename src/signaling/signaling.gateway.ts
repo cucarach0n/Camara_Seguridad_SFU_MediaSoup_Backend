@@ -20,6 +20,7 @@ import { JwtService } from '@nestjs/jwt';
 import { GatewaysDbService } from '../gateways-db/gateways-db.service';
 import { TransmisionesService } from '../transmisiones/transmisiones.service';
 import { WsAuthMiddleware } from './ws-auth.middleware';
+import { LogsService } from '../logs/logs.service';
 
 @WebSocketGateway({ cors: true })
 export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -54,6 +55,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     private jwtService: JwtService,
     private gatewaysDbService: GatewaysDbService,
     private transmisionesService: TransmisionesService,
+    private logsService: LogsService,
   ) {}
 
   afterInit(server: Server) {
@@ -116,6 +118,8 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
           this.logger.error(`Error en auto-reconexión de gateway: ${e.message}`);
         }
       }, 5000);
+      
+      this.logsService.info('Gateway', `Gateway conectado: ${client.data.gatewayId}`, undefined, { socketId: client.id });
     }
   }
 
@@ -129,6 +133,10 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       this.gatewaysDbService.marcarConectado(client.data.gatewayDbId, 0);
       
       const gatewayId = client.data.gatewayId;
+      this.logger.warn(`Gateway Desconectado: ${gatewayId}`);
+      this.gateways.delete(client.id);
+      
+      this.logsService.warning('Gateway', `Gateway desconectado: ${gatewayId}`, undefined, { socketId: client.id });
       
       // 2. Apagar todas las transmisiones activas que dependían de este gateway local
       for (const [cameraId, streamInfo] of this.rtspStreams.entries()) {
@@ -860,6 +868,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   async handleGatewayStreamFailed(@ConnectedSocket() client: Socket, @MessageBody() data: { cameraId: string }) {
     if (!client.data.isGateway) return;
     this.logger.warn(`Gateway notificó fallo definitivo en cámara ${data.cameraId}`);
+    await this.logsService.error('Gateway', `Fallo definitivo reportado por Gateway local en cámara ${data.cameraId}`, data.cameraId);
     await this.stopRtspStream(data.cameraId, false);
 
     // Auto-reconectar desde el backend si la grabación está activa (para asegurar DVR 24/7)

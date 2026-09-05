@@ -9,6 +9,7 @@ import { TransmisionesService } from '../transmisiones/transmisiones.service';
 import { DvrUploaderService } from './dvr-uploader.service';
 import { forwardRef, Inject } from '@nestjs/common';
 import { RtpProxy } from './rtp-proxy';
+import { LogsService } from '../logs/logs.service';
 
 @Injectable()
 export class RecordingService implements OnModuleDestroy {
@@ -25,7 +26,8 @@ export class RecordingService implements OnModuleDestroy {
     private grabacionesService: GrabacionesService,
     private transmisionesService: TransmisionesService,
     @Inject(forwardRef(() => DvrUploaderService))
-    private dvrUploaderService: DvrUploaderService
+    private dvrUploaderService: DvrUploaderService,
+    private logsService: LogsService
   ) {}
 
   private portCounter = 20000;
@@ -189,6 +191,14 @@ export class RecordingService implements OnModuleDestroy {
       .on('stderr', (stderrLine) => this.logger.debug(`FFmpeg stderr: ${stderrLine}`))
       .on('error', async (err) => {
         this.logger.error(`FFmpeg error: ${err.message}`);
+        
+        // Extract camera ID if streamerId starts with rtsp-
+        let camId: string | undefined = undefined;
+        if (streamerId.startsWith('rtsp-')) {
+          camId = streamerId.split('rtsp-')[1];
+        }
+        
+        await this.logsService.error('DVR', `FFmpeg crasheó para streamer ${streamerId}: ${err.message}`, camId, { streamerId, transmisionId, userId });
         await this.finalizeRecording(streamerId, dirPath);
       })
         .on('end', async () => {
