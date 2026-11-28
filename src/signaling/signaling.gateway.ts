@@ -425,6 +425,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         return rtspList.map(t => ({
           id: t.id.toString(),
           name: t.nombre,
+          rtspUrl: t.url_rtsp,
           isOnline: this.rtspCamerasStatus.get(t.id.toString()) || false,
           isLive: this.rtspStreams.has(t.id.toString()),
           grabacion_activa: t.grabacion_activa === 1
@@ -834,6 +835,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         client.emit('rtsp-cameras-updated', rtspList.map(t => ({
           id: t.id.toString(),
           name: t.nombre,
+          rtspUrl: t.url_rtsp,
           isOnline: this.rtspCamerasStatus.get(t.id.toString()) || false,
           isLive: this.rtspStreams.has(t.id.toString()),
           grabacion_activa: t.grabacion_activa === 1
