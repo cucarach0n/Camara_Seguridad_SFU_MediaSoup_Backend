@@ -39,6 +39,33 @@ export class Transmision {
   @Column({ type: 'tinyint', default: 0 })
   grabacion_activa: number;
 
+  @Column({ type: 'tinyint', default: 0 })
+  onvif_habilitado: number;
+
+  @Column({ type: 'varchar', length: 150, nullable: true })
+  onvif_host: string | null;
+
+  @Column({ type: 'int', nullable: true })
+  onvif_puerto: number | null;
+
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  onvif_usuario: string | null;
+
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  onvif_password: string | null;
+
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  onvif_profile_token: string | null;
+
+  @Column({ type: 'tinyint', default: 0 })
+  soporta_ptz: number;
+
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  fabricante: string | null;
+
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  modelo: string | null;
+
   @CreateDateColumn()
   creado_en: Date;
 }

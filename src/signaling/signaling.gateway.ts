@@ -45,6 +45,16 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   }> = new Map();
   private cameraViewers: Map<string, Set<string>> = new Map();
   private rtspCamerasStatus: Map<string, boolean> = new Map();
+  private pendingStopTimers: Map<string, NodeJS.Timeout> = new Map();
+  private readonly VIEWER_GRACE_PERIOD_MS = 8000;
+
+  private clearPendingStop(cameraId: string) {
+    const timer = this.pendingStopTimers.get(cameraId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingStopTimers.delete(cameraId);
+    }
+  }
 
   // Mapa para reconectar webcams persistentes (socket.id -> webcam-transmisionId)
   private socketStreamerMap: Map<string, string> = new Map();
@@ -352,8 +362,11 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
 
   @SubscribeMessage('getStreamerId')
   handleGetStreamerId() {
-    // Retorna los producer IDs disponibles
-    return [...this.producers.keys()];
+    // Retorna solo productores de webcam (!appData.cameraId); las cámaras RTSP se reconectan
+    // mediante get-rtsp-cameras + request-camera-stream para registrar al espectador y evitar duplicados
+    return [...this.producers.values()]
+      .filter((p) => !p.appData?.cameraId)
+      .map((p) => p.id);
   }
 
   @SubscribeMessage('start-recording')
@@ -428,7 +441,11 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
           rtspUrl: t.url_rtsp,
           isOnline: this.rtspCamerasStatus.get(t.id.toString()) || false,
           isLive: this.rtspStreams.has(t.id.toString()),
-          grabacion_activa: t.grabacion_activa === 1
+          grabacion_activa: t.grabacion_activa === 1,
+          onvifHabilitado: t.onvif_habilitado === 1,
+          soportaPtz: t.soporta_ptz === 1,
+          fabricante: t.fabricante,
+          modelo: t.modelo,
         }));
       } catch(e) {}
     }
@@ -460,6 +477,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         this.cameraViewers.set(cameraId, viewers);
       }
       viewers.add(client.id);
+      this.clearPendingStop(cameraId);
 
       // Si el stream ya está activo
       const activeStream = this.rtspStreams.get(cameraId);
@@ -601,9 +619,6 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       videoProducer,
       audioProducer
     });
-    
-    // Notificar a todos los clientes para que actualicen su UI a "EN VIVO"
-    this.broadcastCameras();
 
     // Iniciar grabación del servidor (Modo B)
     const recordingMode = process.env.RECORDING_MODE || 'A';
@@ -721,6 +736,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       
       if (stream && recordingMode === 'B') {
         if (state) {
+          this.clearPendingStop(cameraId);
           // Iniciar grabación (solo si no hay una ya activa para evitar dobles procesos)
           const activeProducers = [stream.videoProducer];
           if (stream.audioProducer) activeProducers.push(stream.audioProducer);
@@ -761,13 +777,27 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
             return;
           }
         } catch(e) {}
-        
-        this.stopRtspStream(cameraId);
+
+        // Periodo de gracia para tolerar recargas del navegador (F5) sin cortar el stream ni la grabación
+        this.clearPendingStop(cameraId);
+        this.logger.log(`Último viewer salió de cámara ${cameraId}. Esperando ${this.VIEWER_GRACE_PERIOD_MS / 1000}s de gracia antes de detener...`);
+        const timer = setTimeout(async () => {
+          this.pendingStopTimers.delete(cameraId);
+          const currentViewers = this.cameraViewers.get(cameraId);
+          if (currentViewers && currentViewers.size > 0) return;
+          try {
+            const transmision = await this.transmisionesService.findByCameraId(cameraId);
+            if (transmision && Number(transmision.grabacion_activa) === 1) return;
+          } catch(e) {}
+          this.stopRtspStream(cameraId);
+        }, this.VIEWER_GRACE_PERIOD_MS);
+        this.pendingStopTimers.set(cameraId, timer);
       }
     }
   }
 
   public async stopRtspStream(cameraId: string, intentional = true) {
+    this.clearPendingStop(cameraId);
     const stream = this.rtspStreams.get(cameraId);
     if (stream) {
       this.logger.log(`Deteniendo stream RTSP de cámara: ${cameraId}`);
@@ -838,7 +868,11 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
           rtspUrl: t.url_rtsp,
           isOnline: this.rtspCamerasStatus.get(t.id.toString()) || false,
           isLive: this.rtspStreams.has(t.id.toString()),
-          grabacion_activa: t.grabacion_activa === 1
+          grabacion_activa: t.grabacion_activa === 1,
+          onvifHabilitado: t.onvif_habilitado === 1,
+          soportaPtz: t.soporta_ptz === 1,
+          fabricante: t.fabricante,
+          modelo: t.modelo,
         })));
       } catch(e) {}
     }
@@ -885,6 +919,125 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       }
     } catch(e) {
       this.logger.error(`Error verificando grabacion_activa: ${e.message}`);
+    }
+  }
+
+  /**
+   * Envía un evento con respuesta ack al socket conectado de un Gateway local.
+   */
+  public async emitToGatewayWithAck<T = any>(
+    gatewayIdentificador: string,
+    event: string,
+    payload: unknown,
+    timeoutMs = 10000,
+  ): Promise<T> {
+    const gatewayEntry = [...this.gateways.entries()].find(
+      ([_, gw]) => gw.gatewayId === gatewayIdentificador,
+    );
+
+    if (!gatewayEntry) {
+      throw new Error(`El gateway "${gatewayIdentificador}" no está conectado actualmente.`);
+    }
+
+    const [gatewaySocketId] = gatewayEntry;
+    const gatewaySocket = this.server?.sockets?.sockets?.get(gatewaySocketId);
+    if (!gatewaySocket) {
+      throw new Error(`Socket del gateway "${gatewayIdentificador}" no disponible.`);
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Tiempo de espera agotado (${timeoutMs}ms) para evento ${event}`));
+      }, timeoutMs);
+
+      gatewaySocket.emit(event, payload, (response: T) => {
+        clearTimeout(timer);
+        resolve(response);
+      });
+    });
+  }
+
+  // ==================== CONTROL PTZ EN TIEMPO REAL Y EVENTOS ONVIF ====================
+
+  @SubscribeMessage('onvif-ptz-move')
+  async handleOnvifPtzMove(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { cameraId: string; x?: number; y?: number; zoom?: number },
+  ) {
+    const user = client.data?.user;
+    if (!user || !data?.cameraId) return { success: false, error: 'No autorizado' };
+
+    try {
+      const ctx = await this.transmisionesService.getAuthorizedOnvifContext(
+        Number(data.cameraId),
+        user.id,
+        user.rol,
+      );
+      return await this.emitToGatewayWithAck(
+        ctx.gatewayIdentificador,
+        'onvif-ptz-move',
+        { config: ctx.config, x: data.x ?? 0, y: data.y ?? 0, zoom: data.zoom ?? 0 },
+        5000,
+      );
+    } catch (err) {
+      return { success: false, error: (err as Error).message };
+    }
+  }
+
+  @SubscribeMessage('onvif-ptz-stop')
+  async handleOnvifPtzStop(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { cameraId: string },
+  ) {
+    const user = client.data?.user;
+    if (!user || !data?.cameraId) return { success: false, error: 'No autorizado' };
+
+    try {
+      const ctx = await this.transmisionesService.getAuthorizedOnvifContext(
+        Number(data.cameraId),
+        user.id,
+        user.rol,
+      );
+      return await this.emitToGatewayWithAck(
+        ctx.gatewayIdentificador,
+        'onvif-ptz-stop',
+        { config: ctx.config },
+        5000,
+      );
+    } catch (err) {
+      return { success: false, error: (err as Error).message };
+    }
+  }
+
+  @SubscribeMessage('onvif-motion-event')
+  async handleOnvifMotionEvent(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { cameraId: string; topic: string; isMotion: boolean; timestamp: string },
+  ) {
+    if (!client.data?.isGateway || !data?.cameraId) return;
+
+    try {
+      const transmision = await this.transmisionesService.findByCameraId(data.cameraId);
+      if (!transmision) return;
+
+      await this.logsService.info(
+        'ONVIF',
+        `Movimiento detectado en cámara ${transmision.nombre} (${data.cameraId})`,
+        data.cameraId,
+      );
+
+      for (const s of this.server.sockets.sockets.values()) {
+        if (s.data?.isGateway || !s.data?.user) continue;
+        if (s.data.user.rol === 'ADMIN' || s.data.user.id === transmision.user_id) {
+          s.emit('camera-motion', {
+            cameraId: data.cameraId,
+            cameraName: transmision.nombre,
+            timestamp: data.timestamp,
+          });
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`Error procesando onvif-motion-event: ${(err as Error).message}`);
     }
   }
 }

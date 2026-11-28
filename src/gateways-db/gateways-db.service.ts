@@ -26,6 +26,10 @@ export class GatewaysDbService {
     return this.repo.findOne({ where: { identificador }, relations: { usuario: true } });
   }
 
+  async findById(id: number): Promise<Gateway | null> {
+    return this.repo.findOne({ where: { id }, relations: { usuario: true } });
+  }
+
   async marcarConectado(id: number, conectado: number) {
     await this.repo.update(id, {
       conectado,

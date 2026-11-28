@@ -10,6 +10,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { MediasoupService } from './mediasoup/mediasoup.service';
 import { SignalingGateway } from './signaling/signaling.gateway';
+import { OnvifController } from './signaling/onvif.controller';
 import { RecordingService } from './recording/recording.service';
 import { DvrCleanerService } from './recording/dvr-cleaner.service';
 import { GoogleDriveModule } from './google-drive/google-drive.module';
@@ -72,7 +73,7 @@ import { SeedService } from './seed/seed.service';
     GoogleDriveModule,
     LogsModule,
   ],
-  controllers: [AppController],
+  controllers: [AppController, OnvifController],
   providers: [
     AppService,
     MediasoupService,
