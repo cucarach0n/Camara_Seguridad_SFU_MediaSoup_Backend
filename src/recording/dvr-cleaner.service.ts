@@ -2,103 +2,111 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import * as fs from 'fs';
 import * as path from 'path';
+import { DeteccionesService } from '../detecciones/detecciones.service';
+import { getRecordingsRoot } from './storage-path.util';
 
 @Injectable()
 export class DvrCleanerService {
   private readonly logger = new Logger(DvrCleanerService.name);
-  private readonly recordingsDir = path.join(__dirname, '..', '..', 'recordings');
-  private readonly MAX_DAYS = 1;
+  private readonly recordingsDir = getRecordingsRoot();
+  private readonly MAX_VIDEO_DAYS = 1;
+  private readonly MAX_IMAGE_DAYS = 7;
   private readonly CRITICAL_SPACE_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
+
+  constructor(private readonly deteccionesService: DeteccionesService) {}
 
   // Se ejecuta todos los días a las 2:00 AM
   @Cron(CronExpression.EVERY_DAY_AT_2AM)
-  handleCron() {
-    this.logger.log('Iniciando limpieza del DVR (Archivos de más de 24 horas)...');
-    
+  async handleCron() {
+    this.logger.log('Iniciando limpieza del DVR (videos > 24h e imágenes respaldadas en Drive > 7 días)...');
+
     if (!fs.existsSync(this.recordingsDir)) {
       return;
     }
 
     const now = Date.now();
-    const maxAgeMs = this.MAX_DAYS * 24 * 60 * 60 * 1000;
+    const maxVideoAgeMs = this.MAX_VIDEO_DAYS * 24 * 60 * 60 * 1000;
+    const maxImageAgeMs = this.MAX_IMAGE_DAYS * 24 * 60 * 60 * 1000;
 
-    const directories = fs.readdirSync(this.recordingsDir);
+    await this.cleanDirectoryRecursive(this.recordingsDir, now, maxVideoAgeMs, maxImageAgeMs, false);
 
-    for (const dir of directories) {
-      if (dir === 'snapshots') {
-        this.cleanOldSnapshots(path.join(this.recordingsDir, dir), now);
-        continue;
-      }
-      const dirPath = path.join(this.recordingsDir, dir);
-      const stat = fs.statSync(dirPath);
-
-      if (stat.isDirectory()) {
-        const files = fs.readdirSync(dirPath);
-        let hasRecentFiles = false;
-
-        for (const file of files) {
-          const filePath = path.join(dirPath, file);
-          const fileStat = fs.statSync(filePath);
-          const ageMs = now - fileStat.mtimeMs;
-
-          if (ageMs > maxAgeMs) {
-            this.logger.log(`Borrando archivo antiguo del DVR: ${filePath}`);
-            try {
-              fs.unlinkSync(filePath);
-            } catch (e) {
-              this.logger.error(`Error borrando ${filePath}`, e);
-            }
-          } else {
-            hasRecentFiles = true;
-          }
-        }
-
-        // Solo borrar el directorio si quedó completamente vacío y ya no tiene uso reciente.
-        // Evita romper ffmpeg si casualmente estaba escribiendo.
-        if (!hasRecentFiles) {
-           const remainingFiles = fs.readdirSync(dirPath);
-           if (remainingFiles.length === 0) {
-             const dirDate = new Date(dir).getTime();
-             const dirAgeMs = isNaN(dirDate) ? (now - stat.mtimeMs) : (now - dirDate);
-             
-             // Darle margen de 2 días a los directorios vacíos antes de borrarlos
-             if (dirAgeMs > maxAgeMs * 2) {
-               this.logger.log(`Borrando directorio vacío y antiguo: ${dirPath}`);
-               try {
-                 fs.rmdirSync(dirPath);
-               } catch (e) {
-                 this.logger.error(`Error borrando directorio ${dirPath}`, e);
-               }
-             }
-           }
-        }
-      }
-    }
-    
     this.logger.log('Limpieza del DVR finalizada.');
   }
 
-  private cleanOldSnapshots(snapshotsRoot: string, now: number) {
-    if (!fs.existsSync(snapshotsRoot)) return;
-    const maxSnapshotAgeMs = 7 * 24 * 60 * 60 * 1000; // Retener miniaturas IA por 7 días
+  private async cleanDirectoryRecursive(
+    currentDir: string,
+    now: number,
+    maxVideoAgeMs: number,
+    maxImageAgeMs: number,
+    inImagesFolder: boolean,
+  ): Promise<void> {
+    let entries: fs.Dirent[];
     try {
-      const subdirs = fs.readdirSync(snapshotsRoot);
-      for (const sub of subdirs) {
-        const subPath = path.join(snapshotsRoot, sub);
-        if (!fs.statSync(subPath).isDirectory()) continue;
-        const files = fs.readdirSync(subPath);
-        for (const file of files) {
-          const fp = path.join(subPath, file);
-          if (now - fs.statSync(fp).mtimeMs > maxSnapshotAgeMs) {
-            try { fs.unlinkSync(fp); } catch {}
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        const isImgDir = inImagesFolder || entry.name === 'imagenes' || entry.name === 'snapshots';
+        await this.cleanDirectoryRecursive(fullPath, now, maxVideoAgeMs, maxImageAgeMs, isImgDir);
+
+        // Solo eliminar carpetas legadas con nombre YYYY-MM-DD si quedaron vacías y tienen > 2 días
+        if (/^\d{4}-\d{2}-\d{2}$/.test(entry.name)) {
+          try {
+            const remaining = fs.readdirSync(fullPath);
+            if (remaining.length === 0) {
+              const dirDate = new Date(entry.name).getTime();
+              if (!isNaN(dirDate) && now - dirDate > maxVideoAgeMs * 2) {
+                fs.rmdirSync(fullPath);
+                this.logger.log(`Borrando directorio legado vacío y antiguo: ${fullPath}`);
+              }
+            }
+          } catch {}
+        }
+        continue;
+      }
+
+      if (!entry.isFile()) continue;
+
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+
+      const ageMs = now - stat.mtimeMs;
+      const lower = entry.name.toLowerCase();
+
+      if (inImagesFolder || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png')) {
+        // Retención local de imágenes por 7 días; purgar solo si ya fueron respaldadas en Google Drive
+        if (ageMs > maxImageAgeMs) {
+          const relPath = path.relative(this.recordingsDir, fullPath).replace(/\\/g, '/');
+          try {
+            const safeToPurge = await this.deteccionesService.isSnapshotSafeToPurge(relPath);
+            if (safeToPurge) {
+              fs.unlinkSync(fullPath);
+              this.logger.log(`Borrada imagen local respaldada en Drive (> ${this.MAX_IMAGE_DAYS}d): ${relPath}`);
+            }
+          } catch (e) {
+            this.logger.warn(`Error verificando/purgando imagen ${relPath}: ${(e as Error).message}`);
           }
         }
-        if (fs.readdirSync(subPath).length === 0) {
-          try { fs.rmdirSync(subPath); } catch {}
+        continue;
+      }
+
+      // Videos (.mp4, .webm, .mkv) y marcadores (.processed, .uploaded)
+      if (ageMs > maxVideoAgeMs) {
+        try {
+          fs.unlinkSync(fullPath);
+          this.logger.log(`Borrando archivo antiguo del DVR: ${fullPath}`);
+        } catch (e) {
+          this.logger.error(`Error borrando ${fullPath}`, e);
         }
       }
-    } catch (e) {
-      this.logger.warn(`Error limpiando snapshots IA: ${(e as Error).message}`);
     }
   }
 
@@ -106,15 +114,15 @@ export class DvrCleanerService {
   @Cron(CronExpression.EVERY_MINUTE)
   checkDiskSpace() {
     if (!fs.existsSync(this.recordingsDir)) return;
-    
+
     try {
-      // fs.statfsSync está disponible en Node >= 19
       const stats = fs.statfsSync(this.recordingsDir);
-      // bavail es el total de bloques disponibles para el usuario no privilegiado
       const freeSpace = stats.bavail * stats.bsize;
-      
+
       if (freeSpace < this.CRITICAL_SPACE_BYTES) {
-        this.logger.warn(`¡ESPACIO CRÍTICO! Solo quedan ${Math.round(freeSpace / 1024 / 1024)} MB. Eliminando los 2 videos más antiguos.`);
+        this.logger.warn(
+          `¡ESPACIO CRÍTICO! Solo quedan ${Math.round(freeSpace / 1024 / 1024)} MB. Eliminando los 2 videos más antiguos.`,
+        );
         this.emergencyCleanup(2);
       }
     } catch (e) {
@@ -122,34 +130,42 @@ export class DvrCleanerService {
     }
   }
 
-  private emergencyCleanup(count: number) {
-    const directories = fs.readdirSync(this.recordingsDir);
-    let allFiles: { path: string; mtimeMs: number }[] = [];
-
-    for (const dir of directories) {
-      if (dir === 'snapshots') continue;
-      const dirPath = path.join(this.recordingsDir, dir);
-      if (fs.statSync(dirPath).isDirectory()) {
-        const files = fs.readdirSync(dirPath).filter(f => f.endsWith('.mp4'));
-        for (const file of files) {
-          const filePath = path.join(dirPath, file);
-          allFiles.push({ path: filePath, mtimeMs: fs.statSync(filePath).mtimeMs });
-        }
-      }
+  private collectAllVideos(currentDir: string, acc: Array<{ path: string; mtimeMs: number }>) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
     }
 
-    // Ordenar de más antiguo a más reciente
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'imagenes' || entry.name === 'snapshots') continue;
+        this.collectAllVideos(fullPath, acc);
+      } else if (entry.isFile() && (entry.name.endsWith('.mp4') || entry.name.endsWith('.webm') || entry.name.endsWith('.mkv'))) {
+        try {
+          acc.push({ path: fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs });
+        } catch {}
+      }
+    }
+  }
+
+  private emergencyCleanup(count: number) {
+    const allFiles: Array<{ path: string; mtimeMs: number }> = [];
+    this.collectAllVideos(this.recordingsDir, allFiles);
+
     allFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
 
-    // Borrar los 'count' más antiguos
     for (let i = 0; i < count && i < allFiles.length; i++) {
       try {
         this.logger.warn(`Borrando archivo antiguo de emergencia para liberar espacio: ${allFiles[i].path}`);
         fs.unlinkSync(allFiles[i].path);
-        // Borrar el marcador si existe para no dejar basura
-        const markerPath = `${allFiles[i].path}.uploaded`;
-        if (fs.existsSync(markerPath)) {
-          fs.unlinkSync(markerPath);
+        for (const suffix of ['.processed', '.uploaded']) {
+          const markerPath = `${allFiles[i].path}${suffix}`;
+          if (fs.existsSync(markerPath)) {
+            fs.unlinkSync(markerPath);
+          }
         }
       } catch (e) {
         this.logger.error(`Error al borrar de emergencia ${allFiles[i].path}`, e);

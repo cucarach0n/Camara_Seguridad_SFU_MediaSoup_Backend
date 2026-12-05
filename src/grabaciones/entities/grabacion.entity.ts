@@ -21,6 +21,9 @@ export class Grabacion {
   @JoinColumn({ name: 'transmision_id' })
   transmision: Transmision | null;
 
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  camara_nombre: string | null;
+
   @Column({ type: 'varchar', length: 255 })
   nombre_archivo: string;
 

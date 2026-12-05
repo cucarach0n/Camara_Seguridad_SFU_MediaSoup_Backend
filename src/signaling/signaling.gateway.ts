@@ -73,6 +73,16 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
 
   afterInit(server: Server) {
     server.use(WsAuthMiddleware(this.jwtService, this.gatewaysDbService));
+
+    // Hooks para detener streams/DVR y refrescar el muro al eliminar lógicamente una cámara
+    this.transmisionesService.onBeforeCameraDeleted = async (cameraId: string) => {
+      await this.stopRtspStream(cameraId, true);
+      this.cameraViewers.delete(cameraId);
+      this.rtspCamerasStatus.delete(cameraId);
+    };
+    this.transmisionesService.onAfterCameraDeleted = async () => {
+      await this.broadcastCameras();
+    };
     
     // Iniciar sondeo automático a Gateways cada 10 segundos
     setInterval(async () => {
@@ -1095,6 +1105,10 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         transmision.user_id,
         transmision.id,
         data,
+        {
+          username: transmision.usuario?.username,
+          cameraName: transmision.nombre,
+        },
       );
 
       if (!data.isUpdate) {

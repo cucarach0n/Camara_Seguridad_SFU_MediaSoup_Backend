@@ -8,8 +8,12 @@ import { GrabacionesService } from '../grabaciones/grabaciones.service';
 import { TransmisionesService } from '../transmisiones/transmisiones.service';
 import { DvrUploaderService } from './dvr-uploader.service';
 import { forwardRef, Inject } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
 import { RtpProxy } from './rtp-proxy';
 import { LogsService } from '../logs/logs.service';
+import { Usuario } from '../usuarios/entities/usuario.entity';
+import { buildCameraRelativeDir, resolveRecordingPath } from './storage-path.util';
 
 @Injectable()
 export class RecordingService implements OnModuleDestroy {
@@ -27,7 +31,9 @@ export class RecordingService implements OnModuleDestroy {
     private transmisionesService: TransmisionesService,
     @Inject(forwardRef(() => DvrUploaderService))
     private dvrUploaderService: DvrUploaderService,
-    private logsService: LogsService
+    private logsService: LogsService,
+    @InjectRepository(Usuario)
+    private usuariosRepo: Repository<Usuario>,
   ) {}
 
   private portCounter = 20000;
@@ -41,6 +47,10 @@ export class RecordingService implements OnModuleDestroy {
     if (producers.length === 0) return;
 
     let targetFps = 20;
+    let cameraName: string | null = null;
+    let username: string | null = null;
+    let resolvedUserId = userId;
+
     if (transmisionId) {
       const t = await this.transmisionesService.findById(transmisionId);
       // Solo las cámaras RTSP validan grabacion_activa. Las webcams graban a petición del usuario.
@@ -51,6 +61,16 @@ export class RecordingService implements OnModuleDestroy {
       if (t?.video_fps) {
         targetFps = Number(t.video_fps);
       }
+      cameraName = t?.nombre || null;
+      username = t?.usuario?.username || null;
+      if (!resolvedUserId && t?.user_id) {
+        resolvedUserId = t.user_id;
+      }
+    }
+
+    if (!username && resolvedUserId) {
+      const user = await this.usuariosRepo.findOne({ where: { id: resolvedUserId } });
+      username = user?.username || null;
     }
 
     const isResume = this.ffmpegProcesses.has(streamerId);
@@ -157,16 +177,21 @@ export class RecordingService implements OnModuleDestroy {
       const sdpPath = path.join(__dirname, '..', '..', `stream-${streamerId}.sdp`);
       fs.writeFileSync(sdpPath, sdpString);
 
-    const now = new Date();
-    const dateStr = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
-    const dirPath = path.join(__dirname, '..', '..', 'recordings', dateStr);
+    // Estructura jerárquica unificada: <username>_id_<userId>/<camara>_id_<camaraId>/
+    const relDir = resolvedUserId
+      ? buildCameraRelativeDir(username, resolvedUserId, cameraName, transmisionId || null)
+      : (() => {
+          const now = new Date();
+          return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        })();
+    const dirPath = resolveRecordingPath(relDir);
     if (!fs.existsSync(dirPath)) {
       fs.mkdirSync(dirPath, { recursive: true });
     }
     
     // El nombre incluye los IDs para que DvrUploaderService sepa a quién asignarlo
     const tId = transmisionId || 'NA';
-    const uId = userId || 'NA';
+    const uId = resolvedUserId || 'NA';
     const fileNameFormat = `rec__${streamerId}__${tId}__${uId}__%Y%m%d_%H%M%S.mp4`;
     const outputPath = path.join(dirPath, fileNameFormat);
 

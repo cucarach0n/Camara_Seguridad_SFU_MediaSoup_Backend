@@ -3,8 +3,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Grabacion } from './entities/grabacion.entity';
 import { GoogleDriveService } from '../google-drive/google-drive.service';
+import { extractDriveFileId, resolveRecordingPath } from '../recording/storage-path.util';
 import * as fs from 'fs';
-import * as path from 'path';
 
 @Injectable()
 export class GrabacionesService {
@@ -17,6 +17,7 @@ export class GrabacionesService {
   async registrarInicio(data: {
     user_id: number;
     transmision_id: number | null;
+    camara_nombre?: string | null;
     nombre_archivo: string;
     ruta_archivo: string;
     creado_en?: Date;
@@ -69,23 +70,29 @@ export class GrabacionesService {
   async delete(id: number, userId: number, rol: string): Promise<void> {
     const grabacion = await this.getById(id, userId, rol);
 
-    // Borrar de disco si existe
+    // Borrar de disco si existe (usando ruta centralizada compatible con estructura nueva y legada)
     if (grabacion.ruta_archivo && grabacion.nombre_archivo) {
-      const filePath = path.join(__dirname, '..', '..', '..', 'recordings', grabacion.ruta_archivo, grabacion.nombre_archivo);
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-      }
-      const markerPath = `${filePath}.uploaded`;
-      if (fs.existsSync(markerPath)) {
-        fs.unlinkSync(markerPath);
+      try {
+        const filePath = resolveRecordingPath(grabacion.ruta_archivo, grabacion.nombre_archivo);
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+        for (const suffix of ['.processed', '.uploaded']) {
+          const markerPath = `${filePath}${suffix}`;
+          if (fs.existsSync(markerPath)) {
+            fs.unlinkSync(markerPath);
+          }
+        }
+      } catch {
+        // Ignorar si la ruta ya no existe o es inválida
       }
     }
 
     // Borrar de Google Drive si fue subido
     if (grabacion.subido_drive && grabacion.url_drive) {
-      const match = grabacion.url_drive.match(/\/d\/([a-zA-Z0-9_-]+)/);
-      if (match && match[1]) {
-        await this.googleDriveService.deleteFile(match[1]);
+      const fileId = extractDriveFileId(grabacion.url_drive);
+      if (fileId) {
+        await this.googleDriveService.deleteFile(fileId);
       }
     }
 

@@ -59,6 +59,9 @@ export class UpdateIaDto {
 export class TransmisionesService implements OnModuleInit {
   private readonly logger = new Logger(TransmisionesService.name);
 
+  public onBeforeCameraDeleted?: (cameraId: string) => Promise<void> | void;
+  public onAfterCameraDeleted?: (cameraId: string) => Promise<void> | void;
+
   constructor(
     @InjectRepository(Transmision)
     private repo: Repository<Transmision>,
@@ -235,21 +238,30 @@ export class TransmisionesService implements OnModuleInit {
     return this.findById(id);
   }
 
-  async getList(userId: number, rol: string): Promise<Transmision[]> {
+  async getList(userId: number, rol: string, includeDeleted = false): Promise<Transmision[]> {
     const query = this.repo.createQueryBuilder('t')
       .leftJoinAndSelect('t.usuario', 'u')
       .leftJoinAndSelect('t.gateway', 'g')
       .orderBy('t.creado_en', 'DESC');
 
+    if (!includeDeleted) {
+      query.andWhere('t.eliminada = 0');
+    }
+
     if (rol !== 'ADMIN') {
-      query.where('t.user_id = :userId', { userId });
+      query.andWhere('t.user_id = :userId', { userId });
     }
     return query.getMany();
   }
 
-  async findById(id: number): Promise<Transmision> {
-    const t = await this.repo.findOne({ where: { id }, relations: { gateway: true } });
-    if (!t) throw new NotFoundException(`Transmisión ${id} no encontrada`);
+  async findById(id: number, includeDeleted = false): Promise<Transmision> {
+    const t = await this.repo.findOne({
+      where: { id },
+      relations: { gateway: true, usuario: true },
+    });
+    if (!t || (!includeDeleted && Number(t.eliminada) === 1)) {
+      throw new NotFoundException(`Transmisión ${id} no encontrada`);
+    }
     return t;
   }
 
@@ -284,12 +296,46 @@ export class TransmisionesService implements OnModuleInit {
     if (rol !== 'ADMIN' && t.user_id !== userId) {
       throw new ForbiddenException('No tienes permiso sobre esta transmisión');
     }
-    await this.repo.delete(id);
+
+    // 1. Detener stream RTSP, FFmpeg en el gateway y grabación DVR activa antes de ocultar la cámara
+    if (this.onBeforeCameraDeleted) {
+      try {
+        await this.onBeforeCameraDeleted(String(id));
+      } catch (err) {
+        this.logger.warn(`Error deteniendo stream previo a soft-delete de cámara ${id}: ${(err as Error).message}`);
+      }
+    }
+
+    // 2. Eliminación lógica (soft delete) para preservar videos, detecciones IA, galería y estructura Drive
+    await this.repo.update(id, {
+      eliminada: 1,
+      eliminada_en: new Date(),
+      activa: 0,
+      grabacion_activa: 0,
+      ia_habilitada: 0,
+      productor_id: null,
+    });
+
+    // 3. Notificar a los clientes conectados para actualizar el muro en vivo
+    if (this.onAfterCameraDeleted) {
+      try {
+        await this.onAfterCameraDeleted(String(id));
+      } catch (err) {
+        this.logger.warn(`Error notificando eliminación de cámara ${id}: ${(err as Error).message}`);
+      }
+    }
   }
 
-  async findByCameraId(cameraId: string): Promise<Transmision | null> {
-    // cameraId en el signaling gateway puede ser el nombre o un identificador
-    return this.repo.findOne({ where: { id: +cameraId }, relations: { gateway: true } });
+  async findByCameraId(cameraId: string, includeDeleted = false): Promise<Transmision | null> {
+    const numericId = Number(cameraId);
+    if (!Number.isFinite(numericId)) return null;
+    const t = await this.repo.findOne({
+      where: { id: numericId },
+      relations: { gateway: true, usuario: true },
+    });
+    if (!t) return null;
+    if (!includeDeleted && Number(t.eliminada) === 1) return null;
+    return t;
   }
 
   /**

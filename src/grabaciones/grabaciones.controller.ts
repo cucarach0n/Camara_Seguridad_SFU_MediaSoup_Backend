@@ -2,9 +2,9 @@ import { Controller, Get, Delete, Param, Request, UseGuards, ParseIntPipe, Res, 
 import { GrabacionesService } from './grabaciones.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import * as fs from 'fs';
-import * as path from 'path';
 import type { Response } from 'express';
 import { GoogleDriveService } from '../google-drive/google-drive.service';
+import { resolveRecordingPath } from '../recording/storage-path.util';
 
 @Controller('grabaciones')
 @UseGuards(JwtAuthGuard)
@@ -64,7 +64,7 @@ export class GrabacionesController {
     try {
       const record = await this.getCachedRecord(id, req.user.id, req.user.rol);
 
-      const localPath = path.join(__dirname, '..', '..', 'recordings', record.ruta_archivo, record.nombre_archivo);
+      const localPath = resolveRecordingPath(record.ruta_archivo, record.nombre_archivo);
 
       if (fs.existsSync(localPath)) {
         // Stream local file con rangos acotados y liberación segura de stream

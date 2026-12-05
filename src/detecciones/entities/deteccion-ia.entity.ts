@@ -17,12 +17,15 @@ export class DeteccionIa {
   @JoinColumn({ name: 'user_id' })
   usuario: Usuario;
 
-  @Column()
-  transmision_id: number;
+  @Column({ nullable: true })
+  transmision_id: number | null;
 
-  @ManyToOne(() => Transmision, { onDelete: 'CASCADE' })
+  @ManyToOne(() => Transmision, { onDelete: 'SET NULL', nullable: true })
   @JoinColumn({ name: 'transmision_id' })
-  transmision: Transmision;
+  transmision: Transmision | null;
+
+  @Column({ type: 'varchar', length: 100, nullable: true })
+  camara_nombre: string | null;
 
   @Column({ nullable: true })
   grabacion_id: number | null;
@@ -48,6 +51,18 @@ export class DeteccionIa {
 
   @Column({ type: 'varchar', length: 500, nullable: true })
   snapshot_ruta: string | null;
+
+  @Column({ type: 'tinyint', default: 0 })
+  subido_drive: number;
+
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  url_drive: string | null;
+
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  drive_file_id: string | null;
+
+  @Column({ type: 'int', nullable: true })
+  tamanio_bytes: number | null;
 
   @Column({ type: 'datetime' })
   detectado_en: Date;

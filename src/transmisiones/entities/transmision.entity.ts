@@ -90,6 +90,12 @@ export class Transmision {
   @Column({ type: 'tinyint', default: 1 })
   ia_fps: number;
 
+  @Column({ type: 'tinyint', default: 0 })
+  eliminada: number;
+
+  @Column({ type: 'datetime', nullable: true })
+  eliminada_en: Date | null;
+
   @CreateDateColumn()
   creado_en: Date;
 }
