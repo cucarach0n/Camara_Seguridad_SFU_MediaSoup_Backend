@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { GoogleDriveService } from '../google-drive/google-drive.service';
 import { GrabacionesService } from '../grabaciones/grabaciones.service';
+import { DeteccionesService } from '../detecciones/detecciones.service';
 import * as fs from 'fs';
 import * as path from 'path';
 const ffmpeg = require('fluent-ffmpeg');
@@ -13,7 +14,8 @@ export class DvrUploaderService {
 
   constructor(
     private googleDriveService: GoogleDriveService,
-    private grabacionesService: GrabacionesService
+    private grabacionesService: GrabacionesService,
+    private deteccionesService: DeteccionesService,
   ) {}
 
   private getVideoDuration(filePath: string): Promise<number> {
@@ -127,6 +129,16 @@ export class DvrUploaderService {
             
             // Inmediatamente finalizarlo con su tamaño y duración
             await this.grabacionesService.finalizar(grabacionId, stat.size, duracion_segundos, file);
+
+            // Vincular detecciones IA registradas durante el intervalo de este segmento MP4
+            if (transmisionId && startDate) {
+              await this.deteccionesService.vincularConGrabacion(
+                transmisionId,
+                grabacionId,
+                startDate,
+                duracion_segundos,
+              );
+            }
             
             // Crear el marcador para no volver a procesarlo NUNCA MÁS (independiente de si Drive funciona o no)
             fs.writeFileSync(markerPath, '');

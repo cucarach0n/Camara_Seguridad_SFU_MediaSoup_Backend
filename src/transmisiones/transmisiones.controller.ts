@@ -2,7 +2,7 @@ import {
   Controller, Post, Get, Delete, Patch,
   Body, Param, Request, UseGuards, ParseIntPipe, UsePipes, ValidationPipe
 } from '@nestjs/common';
-import { TransmisionesService, CreateTransmisionDto, UpdateCalidadDto } from './transmisiones.service';
+import { TransmisionesService, CreateTransmisionDto, UpdateCalidadDto, UpdateIaDto } from './transmisiones.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 
 @Controller('transmisiones')
@@ -33,6 +33,16 @@ export class TransmisionesController {
     @Request() req,
   ) {
     return this.service.actualizarCalidad(id, req.user.id, req.user.rol, dto);
+  }
+
+  @Patch(':id/ia')
+  @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
+  actualizarIa(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateIaDto,
+    @Request() req,
+  ) {
+    return this.service.actualizarIa(id, req.user.id, req.user.rol, dto);
   }
 
   @Delete(':id')

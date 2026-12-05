@@ -25,6 +25,10 @@ export class DvrCleanerService {
     const directories = fs.readdirSync(this.recordingsDir);
 
     for (const dir of directories) {
+      if (dir === 'snapshots') {
+        this.cleanOldSnapshots(path.join(this.recordingsDir, dir), now);
+        continue;
+      }
       const dirPath = path.join(this.recordingsDir, dir);
       const stat = fs.statSync(dirPath);
 
@@ -74,6 +78,30 @@ export class DvrCleanerService {
     this.logger.log('Limpieza del DVR finalizada.');
   }
 
+  private cleanOldSnapshots(snapshotsRoot: string, now: number) {
+    if (!fs.existsSync(snapshotsRoot)) return;
+    const maxSnapshotAgeMs = 7 * 24 * 60 * 60 * 1000; // Retener miniaturas IA por 7 días
+    try {
+      const subdirs = fs.readdirSync(snapshotsRoot);
+      for (const sub of subdirs) {
+        const subPath = path.join(snapshotsRoot, sub);
+        if (!fs.statSync(subPath).isDirectory()) continue;
+        const files = fs.readdirSync(subPath);
+        for (const file of files) {
+          const fp = path.join(subPath, file);
+          if (now - fs.statSync(fp).mtimeMs > maxSnapshotAgeMs) {
+            try { fs.unlinkSync(fp); } catch {}
+          }
+        }
+        if (fs.readdirSync(subPath).length === 0) {
+          try { fs.rmdirSync(subPath); } catch {}
+        }
+      }
+    } catch (e) {
+      this.logger.warn(`Error limpiando snapshots IA: ${(e as Error).message}`);
+    }
+  }
+
   // Monitoreo de espacio en disco continuo (cada minuto)
   @Cron(CronExpression.EVERY_MINUTE)
   checkDiskSpace() {
@@ -99,6 +127,7 @@ export class DvrCleanerService {
     let allFiles: { path: string; mtimeMs: number }[] = [];
 
     for (const dir of directories) {
+      if (dir === 'snapshots') continue;
       const dirPath = path.join(this.recordingsDir, dir);
       if (fs.statSync(dirPath).isDirectory()) {
         const files = fs.readdirSync(dirPath).filter(f => f.endsWith('.mp4'));

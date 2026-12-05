@@ -78,6 +78,18 @@ export class Transmision {
   @Column({ type: 'varchar', length: 20, default: 'veryfast' })
   video_preset: string;
 
+  @Column({ type: 'tinyint', default: 0 })
+  ia_habilitada: number;
+
+  @Column({ type: 'varchar', length: 255, default: 'person,dog,cat,car' })
+  ia_clases: string;
+
+  @Column({ type: 'decimal', precision: 3, scale: 2, default: 0.5 })
+  ia_confianza_min: number;
+
+  @Column({ type: 'tinyint', default: 1 })
+  ia_fps: number;
+
   @CreateDateColumn()
   creado_en: Date;
 }

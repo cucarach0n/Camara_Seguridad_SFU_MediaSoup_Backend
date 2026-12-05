@@ -22,6 +22,7 @@ import { Gateway } from './gateways-db/entities/gateway.entity';
 import { Transmision } from './transmisiones/entities/transmision.entity';
 import { Grabacion } from './grabaciones/entities/grabacion.entity';
 import { Log } from './logs/entities/log.entity';
+import { DeteccionIa } from './detecciones/entities/deteccion-ia.entity';
 
 // Nueva capa: módulos de autenticación y gobernanza
 import { AuthModule } from './auth/auth.module';
@@ -30,6 +31,7 @@ import { TransmisionesModule } from './transmisiones/transmisiones.module';
 import { GatewaysDbModule } from './gateways-db/gateways-db.module';
 import { GrabacionesModule } from './grabaciones/grabaciones.module';
 import { LogsModule } from './logs/logs.module';
+import { DeteccionesModule } from './detecciones/detecciones.module';
 import { SeedService } from './seed/seed.service';
 
 @Module({
@@ -54,7 +56,7 @@ import { SeedService } from './seed/seed.service';
       username: process.env.DB_USER || 'root',
       password: process.env.DB_PASS || '',
       database: process.env.DB_NAME || 'SCSSOPORGRAM',
-      entities: [Usuario, Gateway, Transmision, Grabacion, Log],
+      entities: [Usuario, Gateway, Transmision, Grabacion, Log, DeteccionIa],
       synchronize: false,
       timezone: 'local',
     }),
@@ -72,6 +74,7 @@ import { SeedService } from './seed/seed.service';
     GrabacionesModule,
     GoogleDriveModule,
     LogsModule,
+    DeteccionesModule,
   ],
   controllers: [AppController, OnvifController],
   providers: [

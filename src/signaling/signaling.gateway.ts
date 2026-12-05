@@ -21,6 +21,8 @@ import { GatewaysDbService } from '../gateways-db/gateways-db.service';
 import { TransmisionesService } from '../transmisiones/transmisiones.service';
 import { WsAuthMiddleware } from './ws-auth.middleware';
 import { LogsService } from '../logs/logs.service';
+import { DeteccionesService } from '../detecciones/detecciones.service';
+import type { IncomingAiDetectionPayload } from '../detecciones/detecciones.service';
 
 @WebSocketGateway({ cors: true })
 export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -66,6 +68,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     private gatewaysDbService: GatewaysDbService,
     private transmisionesService: TransmisionesService,
     private logsService: LogsService,
+    private deteccionesService: DeteccionesService,
   ) {}
 
   afterInit(server: Server) {
@@ -420,6 +423,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
             audioPort: streamInfo.audioTransport ? streamInfo.audioTransport.tuple.localPort : 0,
             backendIp: listenIp,
             videoConfig: this.transmisionesService.extractVideoConfig(transmision),
+            aiConfig: this.transmisionesService.extractAiConfig(transmision),
           });
         }
       } catch (e) {
@@ -443,6 +447,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       fabricante: t.fabricante,
       modelo: t.modelo,
       videoConfig: this.transmisionesService.extractVideoConfig(t),
+      aiConfig: this.transmisionesService.extractAiConfig(t),
     };
   }
 
@@ -560,6 +565,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         audioPort: audioTransport.tuple.localPort,
         backendIp: listenIp,
         videoConfig: this.transmisionesService.extractVideoConfig(transmision),
+        aiConfig: this.transmisionesService.extractAiConfig(transmision),
       }, (ack: any) => {
         clearTimeout(timeout);
         this.logger.log(`Respuesta DIRECTA del gateway local para ${cameraId}: ${JSON.stringify(ack)}`);
@@ -1071,6 +1077,53 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       }
     } catch (err) {
       this.logger.warn(`Error procesando onvif-motion-event: ${(err as Error).message}`);
+    }
+  }
+
+  @SubscribeMessage('ai-detection-event')
+  async handleAiDetectionEvent(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: IncomingAiDetectionPayload,
+  ) {
+    if (!client.data?.isGateway || !data?.cameraId) return;
+
+    try {
+      const transmision = await this.transmisionesService.findByCameraId(data.cameraId);
+      if (!transmision) return;
+
+      const saved = await this.deteccionesService.registrarOActualizarDesdeGateway(
+        transmision.user_id,
+        transmision.id,
+        data,
+      );
+
+      if (!data.isUpdate) {
+        const pct = Math.round((Number(data.confidence) || 0) * 100);
+        await this.logsService.info(
+          'IA',
+          `YOLO detectó ${data.label} (${data.category}, ${pct}%) en cámara ${transmision.nombre} (${data.cameraId})`,
+          data.cameraId,
+        );
+
+        for (const s of this.server.sockets.sockets.values()) {
+          if (s.data?.isGateway || !s.data?.user) continue;
+          if (s.data.user.rol === 'ADMIN' || s.data.user.id === transmision.user_id) {
+            s.emit('camera-ai-detection', {
+              id: Number(saved.id),
+              cameraId: String(transmision.id),
+              cameraName: transmision.nombre,
+              label: data.label,
+              category: data.category,
+              confidence: Number(data.confidence),
+              count: data.count,
+              snapshotRuta: saved.snapshot_ruta,
+              detectedAt: data.detectedAt,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`Error procesando ai-detection-event: ${(err as Error).message}`);
     }
   }
 }
