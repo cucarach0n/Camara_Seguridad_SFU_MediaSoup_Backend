@@ -1126,4 +1126,39 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       this.logger.warn(`Error procesando ai-detection-event: ${(err as Error).message}`);
     }
   }
+
+  @SubscribeMessage('ai-live-boxes')
+  handleAiLiveBoxes(
+    @ConnectedSocket() client: Socket,
+    @MessageBody()
+    data: {
+      cameraId: string;
+      timestamp?: number;
+      boxes: Array<{
+        label: string;
+        category: string;
+        confidence: number;
+        bbox: [number, number, number, number];
+      }>;
+    },
+  ) {
+    if (!client.data?.isGateway || !data?.cameraId) return;
+
+    const camIdStr = String(data.cameraId);
+    const viewers = this.cameraViewers.get(camIdStr);
+    if (!viewers || viewers.size === 0) return;
+
+    const payload = {
+      cameraId: camIdStr,
+      timestamp: data.timestamp || Date.now(),
+      boxes: Array.isArray(data.boxes) ? data.boxes : [],
+    };
+
+    for (const viewerSocketId of viewers) {
+      const viewerSocket = this.server?.sockets?.sockets?.get(viewerSocketId);
+      if (viewerSocket) {
+        viewerSocket.emit('camera-ai-boxes', payload);
+      }
+    }
+  }
 }
