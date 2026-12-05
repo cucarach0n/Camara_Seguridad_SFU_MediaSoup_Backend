@@ -6,11 +6,9 @@ import { join } from 'path';
 
 dotenv.config();
 
-// Forzar zona horaria local si está definida en .env o usar America/Lima por defecto
-if (process.env.TZ) {
-  process.env.TZ = process.env.TZ;
-} else {
-  process.env.TZ = 'America/Lima';
+// Forzar zona horaria local en Linux/macOS (en Windows los binarios MinGW de FFmpeg no reconocen IANA 'America/Lima' y caen a UTC)
+if (process.platform !== 'win32') {
+  process.env.TZ = process.env.TZ || 'America/Lima';
 }
 
 async function bootstrap() {

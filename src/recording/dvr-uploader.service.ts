@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, forwardRef, Inject } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -6,6 +6,7 @@ import { GoogleDriveService } from '../google-drive/google-drive.service';
 import { GrabacionesService } from '../grabaciones/grabaciones.service';
 import { DeteccionesService } from '../detecciones/detecciones.service';
 import { TransmisionesService } from '../transmisiones/transmisiones.service';
+import { RecordingService } from './recording.service';
 import { Usuario } from '../usuarios/entities/usuario.entity';
 import {
   buildCameraFolder,
@@ -22,12 +23,15 @@ export class DvrUploaderService {
   private readonly logger = new Logger(DvrUploaderService.name);
   private readonly recordingsDir = getRecordingsRoot();
   private isProcessing = false;
+  private pendingImmediateStreamers: Set<string> = new Set();
 
   constructor(
     private googleDriveService: GoogleDriveService,
     private grabacionesService: GrabacionesService,
     private deteccionesService: DeteccionesService,
     private transmisionesService: TransmisionesService,
+    @Inject(forwardRef(() => RecordingService))
+    private recordingService: RecordingService,
     @InjectRepository(Usuario)
     private usuariosRepo: Repository<Usuario>,
   ) {}
@@ -130,14 +134,31 @@ export class DvrUploaderService {
     await this.processFiles(true);
   }
 
-  async processAllImmediate() {
-    this.logger.debug('Procesamiento inmediato invocado (bypass cooling time)...');
-    await this.processFiles(false);
+  /**
+   * Procesa inmediatamente los fragmentos cerrados de un streamer específico (sin enfriamiento),
+   * sin tocar jamás los archivos activos de otras cámaras que siguen grabando.
+   */
+  async processAllImmediate(targetStreamerId?: string) {
+    if (targetStreamerId) {
+      this.logger.debug(`Procesamiento inmediato invocado solo para streamer ${targetStreamerId}...`);
+      await this.processFiles(false, targetStreamerId);
+    } else {
+      this.logger.debug('Procesamiento inmediato global invocado (respetando grabaciones activas)...');
+      await this.processFiles(true);
+    }
   }
 
-  private async processFiles(useCoolingTime: boolean) {
+  private extractStreamerId(fileName: string): string | null {
+    const parts = fileName.split('__');
+    return parts.length >= 5 && parts[1] ? parts[1] : null;
+  }
+
+  private async processFiles(useCoolingTime: boolean, targetStreamerId?: string) {
     if (!fs.existsSync(this.recordingsDir)) return;
     if (this.isProcessing) {
+      if (targetStreamerId) {
+        this.pendingImmediateStreamers.add(targetStreamerId);
+      }
       this.logger.debug('Procesamiento DVR ya en curso; omitiendo ejecución solapada.');
       return;
     }
@@ -146,11 +167,28 @@ export class DvrUploaderService {
     try {
       this.logger.debug('Buscando nuevos fragmentos de video e imágenes IA para subir a Google Drive...');
       const now = Date.now();
-      // Tiempo de "enfriamiento" de 2 minutos para asegurar que FFmpeg ya soltó el archivo
-      const MIN_AGE_MS = useCoolingTime ? 2 * 60 * 1000 : 0;
+      const DEFAULT_COOLING_MS = 2 * 60 * 1000;
 
       const videoEntries: Array<{ filePath: string; fileName: string; relDir: string }> = [];
       this.collectVideoFiles(this.recordingsDir, videoEntries);
+
+      // Identificar el archivo más reciente de cada streamer actualmente grabando para NO tocarlo nunca
+      const activeStreamers = this.recordingService.getActiveStreamerIds();
+      const newestFilePerActiveStreamer = new Map<string, { filePath: string; mtimeMs: number; fileName: string }>();
+
+      for (const entry of videoEntries) {
+        const sid = this.extractStreamerId(entry.fileName);
+        if (!sid || !activeStreamers.has(sid)) continue;
+        try {
+          const st = fs.statSync(entry.filePath);
+          const prev = newestFilePerActiveStreamer.get(sid);
+          if (!prev || st.mtimeMs > prev.mtimeMs || (st.mtimeMs === prev.mtimeMs && entry.fileName > prev.fileName)) {
+            newestFilePerActiveStreamer.set(sid, { filePath: entry.filePath, mtimeMs: st.mtimeMs, fileName: entry.fileName });
+          }
+        } catch {
+          // archivo puede haber sido eliminado
+        }
+      }
 
       for (const { filePath, fileName: file, relDir } of videoEntries) {
         const markerPath = `${filePath}.processed`;
@@ -164,11 +202,51 @@ export class DvrUploaderService {
           continue;
         }
 
-        let stat = fs.statSync(filePath);
-        const ageMs = now - stat.mtimeMs;
+        const fileStreamerId = this.extractStreamerId(file);
 
-        // Si el archivo se modificó hace menos de 2 minutos, probablemente FFmpeg aún lo está escribiendo
-        if (ageMs < MIN_AGE_MS) continue;
+        // Si fue invocado para un streamer específico que acaba de detenerse, NO tocar archivos de otras cámaras
+        if (targetStreamerId && fileStreamerId !== targetStreamerId) {
+          continue;
+        }
+
+        // Protección crítica: NUNCA remuxear ni reemplazar el segmento actual de un streamer que está grabando en vivo
+        if (fileStreamerId && this.recordingService.isRecordingActive(fileStreamerId)) {
+          const activeNewest = newestFilePerActiveStreamer.get(fileStreamerId);
+          if (activeNewest && activeNewest.filePath === filePath) {
+            this.logger.debug(`Omitiendo segmento actualmente en grabación activa: ${file}`);
+            continue;
+          }
+        }
+
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(filePath);
+        } catch {
+          continue;
+        }
+        const originalMtimeMs = stat.mtimeMs;
+        const ageMs = now - originalMtimeMs;
+
+        // Solo omitir tiempo de enfriamiento si coincide con targetStreamerId Y ese streamer ya no está grabando
+        const canBypassCooling =
+          !useCoolingTime &&
+          Boolean(targetStreamerId) &&
+          fileStreamerId === targetStreamerId &&
+          !this.recordingService.isRecordingActive(targetStreamerId);
+
+        const minAgeMs = canBypassCooling ? 0 : DEFAULT_COOLING_MS;
+
+        // Si el archivo se modificó recientemente, esperar a que FFmpeg termine de cerrarlo
+        if (ageMs < minAgeMs) continue;
+
+        // Descartar archivos vacíos o truncados sin datos útiles (< 1KB)
+        if (stat.size < 1024) {
+          this.logger.warn(`Archivo de grabación vacío o corrupto (${stat.size} bytes), descartando: ${file}`);
+          try {
+            fs.writeFileSync(markerPath, '');
+          } catch {}
+          continue;
+        }
 
         // Consolidar fMP4 -> MP4 +faststart antes de medir tamaño, registrar en BD y subir a Drive
         if (file.endsWith('.mp4')) {
@@ -197,7 +275,7 @@ export class DvrUploaderService {
               const sec = parseInt(dateStr.substring(13, 15), 10);
 
               startDate = new Date(year, month, day, hour, min, sec);
-              const duracion_matematica = Math.floor((stat.mtimeMs - startDate.getTime()) / 1000);
+              const duracion_matematica = Math.floor((originalMtimeMs - startDate.getTime()) / 1000);
               const duracion_real = await this.getVideoDuration(filePath);
 
               duracion_segundos = duracion_real > 0 ? duracion_real : Math.max(0, duracion_matematica);
@@ -290,6 +368,15 @@ export class DvrUploaderService {
       await this.deteccionesService.uploadPendingSnapshots(50);
     } finally {
       this.isProcessing = false;
+      if (this.pendingImmediateStreamers.size > 0) {
+        const nextStreamer = this.pendingImmediateStreamers.values().next().value;
+        this.pendingImmediateStreamers.delete(nextStreamer);
+        setImmediate(() => {
+          this.processFiles(false, nextStreamer).catch((e) =>
+            this.logger.error(`Error procesando streamer pendiente ${nextStreamer}: ${e.message}`),
+          );
+        });
+      }
     }
   }
 }

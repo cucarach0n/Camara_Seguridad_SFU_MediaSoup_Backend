@@ -49,6 +49,11 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   private cameraViewers: Map<string, Set<string>> = new Map();
   private rtspCamerasStatus: Map<string, boolean> = new Map();
   private pendingStopTimers: Map<string, NodeJS.Timeout> = new Map();
+  private pendingDvrTimers: Map<string, NodeJS.Timeout> = new Map();
+  private pendingReconnectTimers: Map<string, NodeJS.Timeout> = new Map();
+  private startingStreams: Map<string, Promise<any>> = new Map();
+  private streamGenerations: Map<string, number> = new Map();
+  private reconnectAttempts: Map<string, { count: number; lastFailAt: number }> = new Map();
   private readonly VIEWER_GRACE_PERIOD_MS = 8000;
 
   private clearPendingStop(cameraId: string) {
@@ -56,6 +61,22 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     if (timer) {
       clearTimeout(timer);
       this.pendingStopTimers.delete(cameraId);
+    }
+  }
+
+  private clearPendingDvr(cameraId: string) {
+    const timer = this.pendingDvrTimers.get(cameraId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingDvrTimers.delete(cameraId);
+    }
+  }
+
+  private clearPendingReconnect(cameraId: string) {
+    const timer = this.pendingReconnectTimers.get(cameraId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingReconnectTimers.delete(cameraId);
     }
   }
 
@@ -174,11 +195,11 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       this.logsService.warning('Gateway', `Gateway desconectado: ${gatewayId}`, undefined, { socketId: client.id });
       
       // 2. Apagar todas las transmisiones activas que dependían de este gateway local
-      for (const [cameraId, streamInfo] of this.rtspStreams.entries()) {
+      for (const [cameraId] of [...this.rtspStreams.entries()]) {
         const trans = await this.transmisionesService.findByCameraId(cameraId);
         if (trans && trans.gateway?.identificador === gatewayId) {
           this.logger.warn(`Gateway ${gatewayId} desconectado. Apagando stream de cámara ${cameraId}`);
-          this.stopRtspStream(cameraId);
+          await this.stopRtspStream(cameraId, false);
         }
       }
 
@@ -432,6 +453,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     // los espectadores siguen esperando el video. Le decimos al gateway que retome
     // todas las transmisiones de sus cámaras que figuran como activas en el backend.
     for (const [cameraId, streamInfo] of this.rtspStreams.entries()) {
+      if (this.startingStreams.has(cameraId)) continue;
       try {
         const transmision = await this.transmisionesService.findByCameraId(cameraId);
         if (transmision && transmision.gateway && transmision.gateway.identificador === gatewayId) {
@@ -530,6 +552,52 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   }
 
   public async internalStartCameraStream(cameraId: string): Promise<any> {
+    const camIdStr = String(cameraId);
+    this.clearPendingReconnect(camIdStr);
+
+    const activeStream = this.rtspStreams.get(camIdStr);
+    if (activeStream) {
+      return {
+        videoProducerId: activeStream.videoProducer.id,
+        audioProducerId: activeStream.audioProducer ? activeStream.audioProducer.id : null
+      };
+    }
+
+    const inflight = this.startingStreams.get(camIdStr);
+    if (inflight) {
+      this.logger.log(`Inicio de stream ya en curso para cámara ${camIdStr}; esperando solicitud activa...`);
+      return inflight;
+    }
+
+    const startPromise = this.doStartCameraStream(camIdStr);
+    this.startingStreams.set(camIdStr, startPromise);
+    try {
+      return await startPromise;
+    } finally {
+      if (this.startingStreams.get(camIdStr) === startPromise) {
+        this.startingStreams.delete(camIdStr);
+      }
+    }
+  }
+
+  private async doStartCameraStream(cameraId: string): Promise<any> {
+    let videoTransport: types.PlainTransport | null = null;
+    let audioTransport: types.PlainTransport | null = null;
+    const myGen = this.streamGenerations.get(cameraId) || 0;
+
+    const cleanupTransports = () => {
+      if (videoTransport) {
+        try { videoTransport.close(); } catch {}
+        this.transports.delete(`gateway_video_${videoTransport.id}`);
+        videoTransport = null;
+      }
+      if (audioTransport) {
+        try { audioTransport.close(); } catch {}
+        this.transports.delete(`gateway_audio_${audioTransport.id}`);
+        audioTransport = null;
+      }
+    };
+
     try {
       const transmision = await this.transmisionesService.findByCameraId(cameraId);
       if (!transmision || !transmision.gateway) {
@@ -556,140 +624,160 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       }
 
       // 1. Crear PlainTransports de MediaSoup con comedia: true para el ingreso de paquetes RTP
-    const videoTransport = await this.mediasoupService.createPlainTransport({ comedia: true });
-    const audioTransport = await this.mediasoupService.createPlainTransport({ comedia: true });
+      videoTransport = await this.mediasoupService.createPlainTransport({ comedia: true });
+      audioTransport = await this.mediasoupService.createPlainTransport({ comedia: true });
 
-    this.transports.set(`gateway_video_${videoTransport.id}`, videoTransport);
-    this.transports.set(`gateway_audio_${audioTransport.id}`, audioTransport);
+      this.transports.set(`gateway_video_${videoTransport.id}`, videoTransport);
+      this.transports.set(`gateway_audio_${audioTransport.id}`, audioTransport);
 
-    // 2. Notificar al gateway local para iniciar el streaming RTP vía FFmpeg y esperar confirmación
-    const listenIp = process.env.LISTEN_IP || '127.0.0.1';
-    this.logger.log(`Emitiendo start-rtsp-stream a gateway para cámara: ${cameraId}`);
+      // 2. Notificar al gateway local para iniciar el streaming RTP vía FFmpeg y esperar confirmación
+      const listenIp = process.env.LISTEN_IP || '127.0.0.1';
+      this.logger.log(`Emitiendo start-rtsp-stream a gateway para cámara: ${cameraId}`);
 
-    const gatewayResponse = await new Promise<{ hasAudio: boolean } | null>((resolve) => {
-      const timeout = setTimeout(() => {
-        this.logger.warn(`Timeout esperando respuesta del gateway local para cámara: ${cameraId}`);
-        resolve(null);
-      }, 10000);
+      const gatewayResponse = await new Promise<{ hasAudio: boolean; error?: string; superseded?: boolean } | null>((resolve) => {
+        const timeout = setTimeout(() => {
+          this.logger.warn(`Timeout esperando respuesta del gateway local para cámara: ${cameraId}`);
+          resolve(null);
+        }, 12000);
 
-      const gatewaySocket = this.server.sockets.sockets.get(gatewaySocketId);
-      if (!gatewaySocket) {
-        this.logger.error(`Gateway socket ${gatewaySocketId} no encontrado al intentar emitir start-rtsp-stream`);
-        clearTimeout(timeout);
-        resolve(null);
-        return;
+        const gatewaySocket = this.server.sockets.sockets.get(gatewaySocketId!);
+        if (!gatewaySocket) {
+          this.logger.error(`Gateway socket ${gatewaySocketId} no encontrado al intentar emitir start-rtsp-stream`);
+          clearTimeout(timeout);
+          resolve(null);
+          return;
+        }
+
+        gatewaySocket.emit('start-rtsp-stream', {
+          cameraId,
+          rtspUrl: transmision.url_rtsp,
+          videoPort: videoTransport!.tuple.localPort,
+          audioPort: audioTransport!.tuple.localPort,
+          backendIp: listenIp,
+          videoConfig: this.transmisionesService.extractVideoConfig(transmision),
+          aiConfig: this.transmisionesService.extractAiConfig(transmision),
+        }, (ack: any) => {
+          clearTimeout(timeout);
+          this.logger.log(`Respuesta DIRECTA del gateway local para ${cameraId}: ${JSON.stringify(ack)}`);
+          resolve(ack);
+        });
+      });
+
+      // Verificar si la cámara fue detenida o reemplazada mientras esperábamos al gateway
+      if ((this.streamGenerations.get(cameraId) || 0) !== myGen || this.rtspStreams.has(cameraId)) {
+        this.logger.warn(`Inicio de cámara ${cameraId} cancelado/obsoleto durante handshake con gateway. Limpiando transportes.`);
+        cleanupTransports();
+        const existing = this.rtspStreams.get(cameraId);
+        if (existing) {
+          return {
+            videoProducerId: existing.videoProducer.id,
+            audioProducerId: existing.audioProducer ? existing.audioProducer.id : null
+          };
+        }
+        return { error: 'Inicio de transmisión cancelado' };
       }
 
-      gatewaySocket.emit('start-rtsp-stream', {
-        cameraId,
-        rtspUrl: transmision.url_rtsp,
-        videoPort: videoTransport.tuple.localPort,
-        audioPort: audioTransport.tuple.localPort,
-        backendIp: listenIp,
-        videoConfig: this.transmisionesService.extractVideoConfig(transmision),
-        aiConfig: this.transmisionesService.extractAiConfig(transmision),
-      }, (ack: any) => {
-        clearTimeout(timeout);
-        this.logger.log(`Respuesta DIRECTA del gateway local para ${cameraId}: ${JSON.stringify(ack)}`);
-        resolve(ack);
-      });
-    });
+      if (gatewayResponse?.error || gatewayResponse?.superseded) {
+        cleanupTransports();
+        return { error: gatewayResponse.error || 'Solicitud reemplazada por una nueva orden' };
+      }
 
-    const hasAudio = gatewayResponse ? gatewayResponse.hasAudio : false;
+      const hasAudio = gatewayResponse ? Boolean(gatewayResponse.hasAudio) : false;
 
-    // 3. Crear los productores en MediaSoup con codecs correspondientes
-    const videoProducer = await videoTransport.produce({
-      kind: 'video',
-      rtpParameters: {
-        codecs: [
-          {
-            mimeType: 'video/H264',
-            payloadType: 101,
-            clockRate: 90000,
-            parameters: {
-              'packetization-mode': 1,
-              'profile-level-id': '42e01f',
-              'level-asymmetry-allowed': 1
-            }
-          }
-        ],
-        encodings: [{ ssrc: 11111 }]
-      },
-      appData: { cameraId }
-    });
-    this.producers.set(videoProducer.id, videoProducer);
-
-    let audioProducer: types.Producer | null = null;
-    if (hasAudio) {
-      audioProducer = await audioTransport.produce({
-        kind: 'audio',
+      // 3. Crear los productores en MediaSoup con codecs correspondientes
+      const videoProducer = await videoTransport.produce({
+        kind: 'video',
         rtpParameters: {
           codecs: [
             {
-              mimeType: 'audio/opus',
-              payloadType: 102,
-              clockRate: 48000,
-              channels: 2
+              mimeType: 'video/H264',
+              payloadType: 101,
+              clockRate: 90000,
+              parameters: {
+                'packetization-mode': 1,
+                'profile-level-id': '42e01f',
+                'level-asymmetry-allowed': 1
+              }
             }
           ],
-          encodings: [{ ssrc: 22222 }]
+          encodings: [{ ssrc: 11111 }]
         },
         appData: { cameraId }
       });
-      this.producers.set(audioProducer.id, audioProducer);
-    } else {
-      // Si la cámara no tiene audio, cerramos el PlainTransport de audio
-      audioTransport.close();
-      this.transports.delete(`gateway_audio_${audioTransport.id}`);
-    }
+      this.producers.set(videoProducer.id, videoProducer);
 
-    const activeProducers: types.Producer[] = [videoProducer];
-    if (audioProducer) {
-      activeProducers.push(audioProducer);
-    }
+      let audioProducer: types.Producer | null = null;
+      if (hasAudio) {
+        audioProducer = await audioTransport.produce({
+          kind: 'audio',
+          rtpParameters: {
+            codecs: [
+              {
+                mimeType: 'audio/opus',
+                payloadType: 102,
+                clockRate: 48000,
+                channels: 2
+              }
+            ],
+            encodings: [{ ssrc: 22222 }]
+          },
+          appData: { cameraId }
+        });
+        this.producers.set(audioProducer.id, audioProducer);
+      } else {
+        // Si la cámara no tiene audio, cerramos el PlainTransport de audio
+        audioTransport.close();
+        this.transports.delete(`gateway_audio_${audioTransport.id}`);
+        audioTransport = null;
+      }
 
-    this.rtspStreams.set(cameraId, {
-      videoTransport,
-      audioTransport: hasAudio ? audioTransport : null,
-      videoProducer,
-      audioProducer
-    });
+      this.rtspStreams.set(cameraId, {
+        videoTransport,
+        audioTransport: hasAudio ? audioTransport : null,
+        videoProducer,
+        audioProducer
+      });
 
-    // Iniciar grabación del servidor (Modo B)
-    const recordingMode = process.env.RECORDING_MODE || 'A';
-    if (recordingMode === 'B') {
-      // Retrasar el arranque del grabador 5 segundos para asegurar que el Gateway
-      // ya conectó a la cámara y está enviando un flujo estable de fotogramas.
-      setTimeout(() => {
-        const stream = this.rtspStreams.get(cameraId);
-        if (stream) {
-          const producers: any[] = [stream.videoProducer];
-          if (stream.audioProducer) producers.push(stream.audioProducer);
+      // Iniciar grabación del servidor (Modo B)
+      const recordingMode = process.env.RECORDING_MODE || 'A';
+      if (recordingMode === 'B') {
+        // Retrasar el arranque del grabador 5 segundos para asegurar que el Gateway
+        // ya conectó a la cámara y está enviando un flujo estable de fotogramas.
+        this.clearPendingDvr(cameraId);
+        const dvrTimer = setTimeout(() => {
+          this.pendingDvrTimers.delete(cameraId);
+          if ((this.streamGenerations.get(cameraId) || 0) !== myGen) return;
+          const stream = this.rtspStreams.get(cameraId);
+          if (stream && stream.videoProducer.id === videoProducer.id) {
+            const producers: any[] = [stream.videoProducer];
+            if (stream.audioProducer) producers.push(stream.audioProducer);
 
-          this.recordingService.startRecording(
-            producers, 
-            `rtsp-${cameraId}`, 
-            transmision.id, 
-            transmision.user_id
-          ).catch(e => this.logger.error(`Error en inicio retrasado de DVR para ${cameraId}: ${e.message}`));
-        }
-      }, 5000);
-    }
+            this.recordingService.startRecording(
+              producers, 
+              `rtsp-${cameraId}`, 
+              transmision.id, 
+              transmision.user_id
+            ).catch(e => this.logger.error(`Error en inicio retrasado de DVR para ${cameraId}: ${e.message}`));
+          }
+        }, 5000);
+        this.pendingDvrTimers.set(cameraId, dvrTimer);
+      }
 
-    // Notificar estado a todos
-    this.broadcastCameras();
+      // Notificar estado a todos
+      this.broadcastCameras();
 
-    // Broadcast a los clientes de que hay nuevos productores disponibles para consumir
-    this.server.emit('new-producer', videoProducer.id);
-    if (audioProducer) {
-      this.server.emit('new-producer', audioProducer.id);
-    }
+      // Broadcast a los clientes de que hay nuevos productores disponibles para consumir
+      this.server.emit('new-producer', videoProducer.id);
+      if (audioProducer) {
+        this.server.emit('new-producer', audioProducer.id);
+      }
 
-    return {
-      videoProducerId: videoProducer.id,
-      audioProducerId: audioProducer ? audioProducer.id : null
-    };
+      return {
+        videoProducerId: videoProducer.id,
+        audioProducerId: audioProducer ? audioProducer.id : null
+      };
     } catch(e) {
+      cleanupTransports();
       this.logger.error(`Error en internalStartCameraStream: ${e.message}`);
       return { error: e.message };
     }
@@ -832,55 +920,66 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   }
 
   public async stopRtspStream(cameraId: string, intentional = true) {
-    this.clearPendingStop(cameraId);
-    const stream = this.rtspStreams.get(cameraId);
-    if (stream) {
-      this.logger.log(`Deteniendo stream RTSP de cámara: ${cameraId}`);
+    const camIdStr = String(cameraId);
+    this.streamGenerations.set(camIdStr, (this.streamGenerations.get(camIdStr) || 0) + 1);
+    this.clearPendingStop(camIdStr);
+    this.clearPendingDvr(camIdStr);
+    if (intentional) {
+      this.clearPendingReconnect(camIdStr);
+    }
 
-      // Detener grabación del servidor si está activa
-      const recordingMode = process.env.RECORDING_MODE || 'A';
-      if (recordingMode === 'B') {
-        this.recordingService.stopRecording(`rtsp-${cameraId}`);
-      }
+    const stream = this.rtspStreams.get(camIdStr);
+    if (stream) {
+      this.rtspStreams.delete(camIdStr);
+      this.logger.log(`Deteniendo stream RTSP de cámara: ${camIdStr}`);
+
+      let dvrActive = false;
 
       // Notificar al gateway para apagar el FFmpeg
       try {
-        const transmision = await this.transmisionesService.findByCameraId(cameraId);
+        const transmision = await this.transmisionesService.findByCameraId(camIdStr);
+        dvrActive = Boolean(transmision && Number(transmision.grabacion_activa) === 1);
         if (transmision && transmision.gateway) {
           const gatewayId = transmision.gateway.identificador;
           const gatewayEntry = [...this.gateways.entries()].find(([_, gw]) => gw.gatewayId === gatewayId);
           if (gatewayEntry) {
             const [gatewaySocketId] = gatewayEntry;
-            this.server.to(gatewaySocketId).emit('stop-rtsp-stream', { cameraId });
+            this.server.to(gatewaySocketId).emit('stop-rtsp-stream', { cameraId: camIdStr });
           }
         }
       } catch (e) {
         this.logger.error(`Error al detener stream RTSP en gateway local: ${e}`);
       }
 
+      // Detener grabación del servidor y esperar a que cierre limpiamente el archivo
+      const recordingMode = process.env.RECORDING_MODE || 'A';
+      if (recordingMode === 'B') {
+        await this.recordingService.stopRecording(`rtsp-${camIdStr}`);
+      }
+
       // Cerrar productores
       this.producers.delete(stream.videoProducer.id);
-      stream.videoProducer.close();
+      try { stream.videoProducer.close(); } catch {}
       
       if (stream.audioProducer) {
         this.producers.delete(stream.audioProducer.id);
-        stream.audioProducer.close();
+        try { stream.audioProducer.close(); } catch {}
       }
 
       // Cerrar transportes y remover del map para evitar fugas de memoria
-      stream.videoTransport.close();
+      try { stream.videoTransport.close(); } catch {}
       this.transports.delete(`gateway_video_${stream.videoTransport.id}`);
       
       if (stream.audioTransport) {
-        stream.audioTransport.close();
+        try { stream.audioTransport.close(); } catch {}
         this.transports.delete(`gateway_audio_${stream.audioTransport.id}`);
       }
 
-      this.rtspStreams.delete(cameraId);
       this.broadcastCameras();
       
       // Notificar a todos los clientes para que cierren el reproductor de inmediato
-      this.server.emit('camera-stopped', { cameraId, intentional });
+      // dvrActive indica al frontend si el backend ya se encargará de auto-reconectar la cámara
+      this.server.emit('camera-stopped', { cameraId: camIdStr, intentional, dvrActive });
     }
   }
 
@@ -964,19 +1063,35 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   @SubscribeMessage('gateway-stream-failed')
   async handleGatewayStreamFailed(@ConnectedSocket() client: Socket, @MessageBody() data: { cameraId: string }) {
     if (!client.data.isGateway) return;
-    this.logger.warn(`Gateway notificó fallo definitivo en cámara ${data.cameraId}`);
-    await this.logsService.error('Gateway', `Fallo definitivo reportado por Gateway local en cámara ${data.cameraId}`, data.cameraId);
-    await this.stopRtspStream(data.cameraId, false);
+    const camIdStr = String(data.cameraId);
+    this.logger.warn(`Gateway notificó fallo definitivo en cámara ${camIdStr}`);
+    await this.logsService.error('Gateway', `Fallo definitivo reportado por Gateway local en cámara ${camIdStr}`, camIdStr);
+    await this.stopRtspStream(camIdStr, false);
 
     // Auto-reconectar desde el backend si la grabación está activa (para asegurar DVR 24/7)
     try {
-      const transmision = await this.transmisionesService.findByCameraId(data.cameraId);
+      const transmision = await this.transmisionesService.findByCameraId(camIdStr);
       if (transmision && Number(transmision.grabacion_activa) === 1) {
-        this.logger.log(`Cámara ${data.cameraId} tiene DVR activo. Intentando auto-reconectar en 10s desde el backend...`);
-        setTimeout(() => {
-          this.logger.log(`Ejecutando auto-reconexión para cámara ${data.cameraId}`);
-          this.internalStartCameraStream(data.cameraId).catch(e => this.logger.error(`Error auto-reconexión: ${e.message}`));
-        }, 10000);
+        this.clearPendingReconnect(camIdStr);
+
+        // Backoff progresivo: 3s en caída aislada, 6s si reitera en <2 min, 10s a partir del 3er intento
+        const now = Date.now();
+        const prev = this.reconnectAttempts.get(camIdStr);
+        const count = prev && now - prev.lastFailAt < 120_000 ? prev.count + 1 : 1;
+        this.reconnectAttempts.set(camIdStr, { count, lastFailAt: now });
+        const delayMs = count === 1 ? 3000 : count === 2 ? 6000 : 10000;
+
+        this.logger.log(`Cámara ${camIdStr} tiene DVR activo. Intentando auto-reconectar en ${delayMs / 1000}s (intento #${count})...`);
+        const timer = setTimeout(() => {
+          this.pendingReconnectTimers.delete(camIdStr);
+          if (this.rtspStreams.has(camIdStr) || this.startingStreams.has(camIdStr)) {
+            this.logger.log(`Auto-reconexión de cámara ${camIdStr} omitida porque ya está activa o iniciando.`);
+            return;
+          }
+          this.logger.log(`Ejecutando auto-reconexión para cámara ${camIdStr}`);
+          this.internalStartCameraStream(camIdStr).catch(e => this.logger.error(`Error auto-reconexión: ${e.message}`));
+        }, delayMs);
+        this.pendingReconnectTimers.set(camIdStr, timer);
       }
     } catch(e) {
       this.logger.error(`Error verificando grabacion_activa: ${e.message}`);

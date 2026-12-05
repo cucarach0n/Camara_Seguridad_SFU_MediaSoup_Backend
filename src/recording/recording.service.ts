@@ -24,6 +24,8 @@ export class RecordingService implements OnModuleDestroy {
   private stopResolvers: Map<string, () => void> = new Map();
   private recordPorts: Map<string, Map<string, number>> = new Map();
   private rtpProxies: Map<string, Map<string, RtpProxy>> = new Map();
+  private startingRecordings: Map<string, Promise<void>> = new Map();
+  private intentionalStopProcs = new WeakSet<any>();
 
   constructor(
     private mediasoupService: MediasoupService,
@@ -40,11 +42,65 @@ export class RecordingService implements OnModuleDestroy {
 
   getFreePort() {
     this.portCounter += 2;
+    if (this.portCounter > 40000) {
+      this.portCounter = 20000;
+    }
     return this.portCounter;
+  }
+
+  public isRecordingActive(streamerId: string): boolean {
+    return this.ffmpegProcesses.has(streamerId);
+  }
+
+  public getActiveStreamerIds(): Set<string> {
+    return new Set(this.ffmpegProcesses.keys());
+  }
+
+  private closeMediaResources(streamerId: string) {
+    const consumers = this.recordConsumers.get(streamerId) || [];
+    for (const consumer of consumers) {
+      try { consumer.close(); } catch {}
+    }
+    this.recordConsumers.delete(streamerId);
+
+    const transports = this.recordTransports.get(streamerId) || [];
+    for (const transport of transports) {
+      try { transport.close(); } catch {}
+    }
+    this.recordTransports.delete(streamerId);
   }
 
   async startRecording(producers: types.Producer[], streamerId: string, transmisionId?: number, userId?: number) {
     if (producers.length === 0) return;
+
+    const existingStart = this.startingRecordings.get(streamerId);
+    if (existingStart) {
+      this.logger.warn(`Ya existe un inicio de grabación en curso para ${streamerId}. Esperando finalización...`);
+      try {
+        await existingStart;
+      } catch {}
+    }
+
+    const startPromise = this.doStartRecording(producers, streamerId, transmisionId, userId);
+    this.startingRecordings.set(streamerId, startPromise);
+    try {
+      await startPromise;
+    } finally {
+      if (this.startingRecordings.get(streamerId) === startPromise) {
+        this.startingRecordings.delete(streamerId);
+      }
+    }
+  }
+
+  private async doStartRecording(producers: types.Producer[], streamerId: string, transmisionId?: number, userId?: number) {
+    if (producers.length === 0) return;
+
+    // Filtrar productores que pudieron cerrarse mientras esperábamos
+    const validProducers = producers.filter(p => !p.closed);
+    if (validProducers.length === 0) {
+      this.logger.warn(`No hay productores abiertos para iniciar grabación de ${streamerId}`);
+      return;
+    }
 
     let targetFps = 20;
     let cameraName: string | null = null;
@@ -75,9 +131,19 @@ export class RecordingService implements OnModuleDestroy {
 
     const isResume = this.ffmpegProcesses.has(streamerId);
     if (isResume) {
-      this.logger.log(`Resumiendo grabación para ${streamerId} (${producers.length} productores)`);
+      const existingConsumers = this.recordConsumers.get(streamerId) || [];
+      const existingIds = existingConsumers.filter(c => !c.closed).map(c => c.producerId).sort().join(',');
+      const incomingIds = validProducers.map(p => p.id).sort().join(',');
+
+      if (existingIds && existingIds === incomingIds) {
+        this.logger.log(`Grabación para ${streamerId} ya está activa con los mismos productores (${incomingIds}). Omitiendo duplicado.`);
+        return;
+      }
+
+      this.logger.log(`Resumiendo grabación para ${streamerId} (${validProducers.length} productores). Cerrando consumers previos...`);
+      this.closeMediaResources(streamerId);
     } else {
-      this.logger.log(`Iniciando grabación para ${streamerId} con ${producers.length} productores: ${producers.map(p => p.kind).join(', ')}`);
+      this.logger.log(`Iniciando grabación para ${streamerId} con ${validProducers.length} productores: ${validProducers.map(p => p.kind).join(', ')}`);
       await this.stopRecording(streamerId);
     }
 
@@ -95,7 +161,7 @@ export class RecordingService implements OnModuleDestroy {
       't=0 0'
     ];
 
-    for (const producer of producers) {
+    for (const producer of validProducers) {
       const plainTransport = await this.mediasoupService.createPlainTransport();
       transports.push(plainTransport);
 
@@ -221,6 +287,12 @@ export class RecordingService implements OnModuleDestroy {
       .on('start', (cmd) => this.logger.log(`FFmpeg started: ${cmd}`))
       .on('stderr', (stderrLine) => this.logger.debug(`FFmpeg stderr: ${stderrLine}`))
       .on('error', async (err) => {
+        if (this.intentionalStopProcs.has(process)) {
+          this.logger.debug(`Grabación DVR detenida intencionalmente para ${streamerId} (${err.message})`);
+          await this.finalizeRecording(streamerId, dirPath, process);
+          return;
+        }
+
         this.logger.error(`FFmpeg error: ${err.message}`);
         
         // Extract camera ID if streamerId starts with rtsp-
@@ -230,11 +302,11 @@ export class RecordingService implements OnModuleDestroy {
         }
         
         await this.logsService.error('DVR', `FFmpeg crasheó para streamer ${streamerId}: ${err.message}`, camId, { streamerId, transmisionId, userId });
-        await this.finalizeRecording(streamerId, dirPath);
+        await this.finalizeRecording(streamerId, dirPath, process);
       })
         .on('end', async () => {
           this.logger.log(`Grabación finalizada para streamer ${streamerId}`);
-          await this.finalizeRecording(streamerId, dirPath);
+          await this.finalizeRecording(streamerId, dirPath, process);
         });
 
       process.save(outputPath);
@@ -247,14 +319,14 @@ export class RecordingService implements OnModuleDestroy {
     // We wait 1.5 seconds to ensure FFmpeg is listening, then request a fresh keyframe.
     setTimeout(async () => {
       for (const consumer of consumers) {
-        if (consumer.kind === 'video') {
+        if (consumer.kind === 'video' && !consumer.closed) {
           try {
             await consumer.requestKeyFrame();
             this.logger.log(`Keyframe requested for video consumer ${consumer.id}`);
             
             // Check if Mediasoup is actually receiving video from the browser
-            const producer = producers.find(p => p.id === consumer.producerId);
-            if (producer) {
+            const producer = validProducers.find(p => p.id === consumer.producerId);
+            if (producer && !producer.closed) {
               const stats = await producer.getStats();
               this.logger.debug(`Stats de red del cliente (${consumer.id}): ${JSON.stringify(stats)}`);
             }
@@ -267,30 +339,75 @@ export class RecordingService implements OnModuleDestroy {
   }
 
   async stopRecording(streamerId: string): Promise<void> {
-    const process = this.ffmpegProcesses.get(streamerId);
+    const proc = this.ffmpegProcesses.get(streamerId);
     let stopPromise = Promise.resolve();
 
-    if (process) {
+    if (proc) {
+      this.intentionalStopProcs.add(proc);
+      const isWin = process.platform === 'win32';
+      let sigtermTimer: NodeJS.Timeout | null = null;
+      let killTimer: NodeJS.Timeout | null = null;
+
       stopPromise = new Promise<void>((resolve) => {
-        this.stopResolvers.set(streamerId, resolve);
+        const done = () => {
+          if (sigtermTimer) clearTimeout(sigtermTimer);
+          if (killTimer) clearTimeout(killTimer);
+          resolve();
+        };
+
+        // En Linux/macOS, enviar SIGTERM tras 1.2s para cierre limpio inmediato (desbloquea udp_read y vacía el MP4)
+        if (!isWin) {
+          sigtermTimer = setTimeout(() => {
+            try {
+              if (proc.ffmpegProc && proc.ffmpegProc.exitCode === null) {
+                proc.ffmpegProc.kill('SIGTERM');
+              }
+            } catch {}
+          }, 1200);
+        }
+
+        // Timeout de seguridad para evitar bloqueos (4s en Windows, 5s en Linux)
+        killTimer = setTimeout(() => {
+          this.logger.warn(`FFmpeg DVR para ${streamerId} no salió a tiempo tras señal de cierre. Finalizando proceso.`);
+          try {
+            if (proc.ffmpegProc && proc.ffmpegProc.exitCode === null) {
+              proc.ffmpegProc.kill('SIGKILL');
+            }
+          } catch {}
+          if (this.stopResolvers.get(streamerId) === done) {
+            this.stopResolvers.delete(streamerId);
+          }
+          done();
+        }, isWin ? 4000 : 5000);
+
+        this.stopResolvers.set(streamerId, done);
       });
 
-      if (process.ffmpegProc && process.ffmpegProc.stdin) {
-        process.ffmpegProc.stdin.write('q\n');
+      if (proc.ffmpegProc && proc.ffmpegProc.stdin && proc.ffmpegProc.stdin.writable) {
+        try {
+          proc.ffmpegProc.stdin.write('q\n');
+          proc.ffmpegProc.stdin.end();
+        } catch {}
 
-        // Send a dummy UDP packet to unblock FFmpeg on Windows so it can process 'q'
+        // Enviar paquete RTCP BYE válido (PT=203) y RTP mínimo (12 bytes) para desbloquear udp_read en Windows
         const dgram = require('dgram');
         const dummyClient = dgram.createSocket('udp4');
+        const rtcpBye = Buffer.from([0x81, 0xcb, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        const minRtp = Buffer.alloc(12);
+        minRtp[0] = 0x80;
         const portsMap = this.recordPorts.get(streamerId);
         if (portsMap) {
           for (const port of portsMap.values()) {
-            dummyClient.send(Buffer.from([0x00]), port, '127.0.0.1', () => {});
+            dummyClient.send(rtcpBye, port + 1, '127.0.0.1', () => {});
+            dummyClient.send(minRtp, port, '127.0.0.1', () => {});
           }
         }
-        setTimeout(() => dummyClient.close(), 100);
+        setTimeout(() => {
+          try { dummyClient.close(); } catch {}
+        }, 150);
 
       } else {
-        process.kill('SIGINT');
+        try { proc.kill('SIGINT'); } catch {}
       }
       this.ffmpegProcesses.delete(streamerId);
       this.recordPorts.delete(streamerId);
@@ -306,17 +423,7 @@ export class RecordingService implements OnModuleDestroy {
     
     // Close consumers and transports FIRST so Mediasoup sends RTCP BYE to FFmpeg
     // This allows FFmpeg to gracefully end the stream, even on Windows
-    const consumers = this.recordConsumers.get(streamerId) || [];
-    for (const consumer of consumers) {
-      consumer.close();
-    }
-    this.recordConsumers.delete(streamerId);
-
-    const transports = this.recordTransports.get(streamerId) || [];
-    for (const transport of transports) {
-      transport.close();
-    }
-    this.recordTransports.delete(streamerId);
+    this.closeMediaResources(streamerId);
 
     // Esperar a que FFmpeg termine de escribir el archivo
     try {
@@ -333,17 +440,7 @@ export class RecordingService implements OnModuleDestroy {
     
     this.logger.log(`Pausando grabación (cerrando consumers) para ${streamerId}. FFmpeg se quedará esperando reconexión por 10s...`);
     
-    const consumers = this.recordConsumers.get(streamerId) || [];
-    for (const consumer of consumers) {
-      consumer.close();
-    }
-    this.recordConsumers.delete(streamerId);
-
-    const transports = this.recordTransports.get(streamerId) || [];
-    for (const transport of transports) {
-      transport.close();
-    }
-    this.recordTransports.delete(streamerId);
+    this.closeMediaResources(streamerId);
     
     // IMPORTANTE: NO matamos a ffmpegProc, ni borramos ffmpegProcesses ni recordPorts.
   }
@@ -355,16 +452,30 @@ export class RecordingService implements OnModuleDestroy {
     }
   }
 
-  private async finalizeRecording(streamerId: string, dirPath: string) {
+  private async finalizeRecording(streamerId: string, dirPath: string, procRef?: any) {
+    // Si FFmpeg terminó inesperadamente (crash/timeout sin pasar por stopRecording), limpiar estado para no dejar proceso zombi en el Map
+    if (procRef && this.ffmpegProcesses.get(streamerId) === procRef) {
+      this.ffmpegProcesses.delete(streamerId);
+      this.recordPorts.delete(streamerId);
+      const proxiesMap = this.rtpProxies.get(streamerId);
+      if (proxiesMap) {
+        for (const proxy of proxiesMap.values()) {
+          proxy.stop();
+        }
+        this.rtpProxies.delete(streamerId);
+      }
+      this.closeMediaResources(streamerId);
+    }
+
     const sdpPath = path.join(__dirname, '..', '..', `stream-${streamerId}.sdp`);
-    if (fs.existsSync(sdpPath)) {
+    if (fs.existsSync(sdpPath) && !this.ffmpegProcesses.has(streamerId)) {
       try { fs.unlinkSync(sdpPath); } catch (e) {}
     }
 
-    // Notificamos al DvrUploaderService para procesar inmediatamente el archivo cerrado
+    // Notificamos al DvrUploaderService para procesar inmediatamente SOLO los fragmentos cerrados de este streamer
     setTimeout(() => {
-      this.dvrUploaderService.processAllImmediate().catch(e => 
-        this.logger.error(`Error en procesamiento inmediato de DVR: ${e.message}`)
+      this.dvrUploaderService.processAllImmediate(streamerId).catch(e => 
+        this.logger.error(`Error en procesamiento inmediato de DVR (${streamerId}): ${e.message}`)
       );
     }, 1000); // 1 sec delay to ensure file lock is released
     
