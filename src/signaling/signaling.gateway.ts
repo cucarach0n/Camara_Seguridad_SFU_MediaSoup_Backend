@@ -23,6 +23,7 @@ import { WsAuthMiddleware } from './ws-auth.middleware';
 import { LogsService } from '../logs/logs.service';
 import { DeteccionesService } from '../detecciones/detecciones.service';
 import type { IncomingAiDetectionPayload } from '../detecciones/detecciones.service';
+import { GeminiService } from '../gemini/gemini.service';
 
 @WebSocketGateway({ cors: true })
 export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -69,6 +70,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     private transmisionesService: TransmisionesService,
     private logsService: LogsService,
     private deteccionesService: DeteccionesService,
+    private geminiService: GeminiService,
   ) {}
 
   afterInit(server: Server) {
@@ -82,6 +84,16 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     };
     this.transmisionesService.onAfterCameraDeleted = async () => {
       await this.broadcastCameras();
+    };
+
+    // Retransmitir en vivo al frontend cuando Gemini enriquece una detección IA
+    this.geminiService.onDetectionEnriched = (enriched) => {
+      for (const s of this.server.sockets.sockets.values()) {
+        if (s.data?.isGateway || !s.data?.user) continue;
+        if (s.data.user.rol === 'ADMIN' || s.data.user.id === enriched.userId) {
+          s.emit('camera-ai-enriched', enriched);
+        }
+      }
     };
     
     // Iniciar sondeo automático a Gateways cada 10 segundos
@@ -1118,6 +1130,11 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
           `YOLO detectó ${data.label} (${data.category}, ${pct}%) en cámara ${transmision.nombre} (${data.cameraId})`,
           data.cameraId,
         );
+
+        // Si la cámara tiene Gemini automático habilitado y la detección guardó imagen, encolar análisis asíncrono
+        if (Number(transmision.gemini_habilitado) === 1 && saved.snapshot_ruta) {
+          this.geminiService.enqueueAutoAnalysis(Number(saved.id), String(transmision.id), transmision.user_id);
+        }
 
         for (const s of this.server.sockets.sockets.values()) {
           if (s.data?.isGateway || !s.data?.user) continue;

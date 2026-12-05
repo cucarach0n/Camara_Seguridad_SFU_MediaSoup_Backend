@@ -4,6 +4,8 @@ import { Transmision } from '../../transmisiones/entities/transmision.entity';
 import { Grabacion } from '../../grabaciones/entities/grabacion.entity';
 
 export type CategoriaDeteccion = 'persona' | 'animal' | 'vehiculo' | 'otro';
+export type GeminiEstado = 'pendiente' | 'procesado' | 'omitido' | 'error';
+export type GeminiRiesgo = 'bajo' | 'medio' | 'alto' | 'critico';
 
 @Entity('detecciones_ia')
 export class DeteccionIa {
@@ -63,6 +65,37 @@ export class DeteccionIa {
 
   @Column({ type: 'int', nullable: true })
   tamanio_bytes: number | null;
+
+  @Column({
+    type: 'enum',
+    enum: ['pendiente', 'procesado', 'omitido', 'error'],
+    nullable: true,
+    default: null,
+  })
+  gemini_estado: GeminiEstado | null;
+
+  @Column({ type: 'tinyint', nullable: true, default: null })
+  gemini_falsa_alarma: number | null;
+
+  @Column({
+    type: 'enum',
+    enum: ['bajo', 'medio', 'alto', 'critico'],
+    nullable: true,
+    default: null,
+  })
+  gemini_riesgo: GeminiRiesgo | null;
+
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  gemini_resumen: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  gemini_detalle: string | null;
+
+  @Column({ type: 'varchar', length: 300, nullable: true })
+  gemini_etiquetas: string | null;
+
+  @Column({ type: 'varchar', length: 60, nullable: true })
+  gemini_modelo: string | null;
 
   @Column({ type: 'datetime' })
   detectado_en: Date;

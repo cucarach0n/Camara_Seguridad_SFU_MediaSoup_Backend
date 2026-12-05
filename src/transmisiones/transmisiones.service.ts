@@ -19,6 +19,7 @@ export interface AiDetectionConfig {
   classes: string[];
   minConfidence: number;
   fps: number;
+  geminiEnabled: boolean;
 }
 
 export class CreateTransmisionDto {
@@ -53,6 +54,7 @@ export class UpdateIaDto {
   @IsString() @IsOptional() ia_clases?: string;
   @IsNumber() @Min(0.25) @Max(0.95) @IsOptional() ia_confianza_min?: number;
   @IsNumber() @Min(1) @Max(3) @IsOptional() ia_fps?: number;
+  @IsOptional() gemini_habilitado?: number | boolean;
 }
 
 @Injectable()
@@ -145,11 +147,13 @@ export class TransmisionesService implements OnModuleInit {
     ia_clases?: string;
     ia_confianza_min?: number;
     ia_fps?: number;
+    gemini_habilitado?: number | boolean;
   }): {
     ia_habilitada: number;
     ia_clases: string;
     ia_confianza_min: number;
     ia_fps: number;
+    gemini_habilitado: number;
   } {
     const ia_habilitada = input.ia_habilitada === true || Number(input.ia_habilitada) === 1 ? 1 : 0;
     const rawClasses = String(input.ia_clases ?? 'person,dog,cat,car')
@@ -162,8 +166,9 @@ export class TransmisionesService implements OnModuleInit {
     const ia_confianza_min = Number(Math.max(0.25, Math.min(0.95, isNaN(rawConf) ? 0.5 : rawConf)).toFixed(2));
     const rawFps = Math.round(Number(input.ia_fps) || 1);
     const ia_fps = Math.max(1, Math.min(3, rawFps));
+    const gemini_habilitado = input.gemini_habilitado === true || Number(input.gemini_habilitado) === 1 ? 1 : 0;
 
-    return { ia_habilitada, ia_clases, ia_confianza_min, ia_fps };
+    return { ia_habilitada, ia_clases, ia_confianza_min, ia_fps, gemini_habilitado };
   }
 
   extractAiConfig(t: Transmision): AiDetectionConfig {
@@ -176,6 +181,7 @@ export class TransmisionesService implements OnModuleInit {
       classes: classes.length > 0 ? classes : ['person', 'dog', 'cat', 'car'],
       minConfidence: Number(t.ia_confianza_min ?? 0.5),
       fps: Number(t.ia_fps ?? 1),
+      geminiEnabled: Number(t.gemini_habilitado) === 1,
     };
   }
 
@@ -233,6 +239,7 @@ export class TransmisionesService implements OnModuleInit {
       ia_clases: dto.ia_clases ?? t.ia_clases,
       ia_confianza_min: dto.ia_confianza_min ?? Number(t.ia_confianza_min),
       ia_fps: dto.ia_fps ?? t.ia_fps,
+      gemini_habilitado: dto.gemini_habilitado ?? t.gemini_habilitado,
     });
     await this.repo.update(id, ai);
     return this.findById(id);

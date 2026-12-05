@@ -383,6 +383,17 @@ export class DeteccionesService {
       subido_drive: Number(d.subido_drive) === 1,
       url_drive: d.url_drive,
       tamanio_bytes: d.tamanio_bytes,
+      gemini_estado: d.gemini_estado,
+      gemini_falsa_alarma: d.gemini_falsa_alarma === null || d.gemini_falsa_alarma === undefined
+        ? null
+        : Number(d.gemini_falsa_alarma) === 1,
+      gemini_riesgo: d.gemini_riesgo,
+      gemini_resumen: d.gemini_resumen,
+      gemini_detalle: d.gemini_detalle,
+      gemini_etiquetas: d.gemini_etiquetas
+        ? d.gemini_etiquetas.split(',').map((s) => s.trim()).filter(Boolean)
+        : [],
+      gemini_modelo: d.gemini_modelo,
       detectado_en: d.detectado_en,
       fin_en: d.fin_en,
       segundo_offset: d.segundo_offset,
@@ -392,7 +403,16 @@ export class DeteccionesService {
   async listar(
     userId: number,
     rol: string,
-    filtros: { fecha?: string; transmisionId?: number; categoria?: string; clase?: string; limit?: number },
+    filtros: {
+      fecha?: string;
+      transmisionId?: number;
+      categoria?: string;
+      clase?: string;
+      riesgo?: string;
+      q?: string;
+      ocultarFalsas?: boolean;
+      limit?: number;
+    },
   ) {
     const qb = this.repo
       .createQueryBuilder('d')
@@ -423,6 +443,22 @@ export class DeteccionesService {
       qb.andWhere('d.clase = :clase', { clase: filtros.clase });
     }
 
+    if (filtros.riesgo && ['bajo', 'medio', 'alto', 'critico'].includes(filtros.riesgo)) {
+      qb.andWhere('d.gemini_riesgo = :riesgo', { riesgo: filtros.riesgo });
+    }
+
+    if (filtros.ocultarFalsas) {
+      qb.andWhere('(d.gemini_falsa_alarma IS NULL OR d.gemini_falsa_alarma = 0)');
+    }
+
+    if (filtros.q && filtros.q.trim()) {
+      const term = `%${filtros.q.trim()}%`;
+      qb.andWhere(
+        '(d.gemini_resumen LIKE :q OR d.gemini_detalle LIKE :q OR d.gemini_etiquetas LIKE :q OR d.clase LIKE :q OR t.nombre LIKE :q OR d.camara_nombre LIKE :q)',
+        { q: term },
+      );
+    }
+
     const limit = Math.min(1000, Math.max(1, Number(filtros.limit) || 500));
     qb.take(limit);
 
@@ -440,6 +476,9 @@ export class DeteccionesService {
       transmisionId?: number;
       categoria?: string;
       clase?: string;
+      riesgo?: string;
+      q?: string;
+      ocultarFalsas?: boolean;
       filterUserId?: number;
       page?: number;
       limit?: number;
@@ -486,6 +525,22 @@ export class DeteccionesService {
 
     if (filtros.clase) {
       qb.andWhere('d.clase = :clase', { clase: filtros.clase });
+    }
+
+    if (filtros.riesgo && ['bajo', 'medio', 'alto', 'critico'].includes(filtros.riesgo)) {
+      qb.andWhere('d.gemini_riesgo = :riesgo', { riesgo: filtros.riesgo });
+    }
+
+    if (filtros.ocultarFalsas) {
+      qb.andWhere('(d.gemini_falsa_alarma IS NULL OR d.gemini_falsa_alarma = 0)');
+    }
+
+    if (filtros.q && filtros.q.trim()) {
+      const term = `%${filtros.q.trim()}%`;
+      qb.andWhere(
+        '(d.gemini_resumen LIKE :q OR d.gemini_detalle LIKE :q OR d.gemini_etiquetas LIKE :q OR d.clase LIKE :q OR t.nombre LIKE :q OR d.camara_nombre LIKE :q)',
+        { q: term },
+      );
     }
 
     const [rows, total] = await qb.skip(offset).take(limit).getManyAndCount();

@@ -91,6 +91,9 @@ export class Transmision {
   ia_fps: number;
 
   @Column({ type: 'tinyint', default: 0 })
+  gemini_habilitado: number;
+
+  @Column({ type: 'tinyint', default: 0 })
   eliminada: number;
 
   @Column({ type: 'datetime', nullable: true })
