@@ -66,6 +66,18 @@ export class Transmision {
   @Column({ type: 'varchar', length: 100, nullable: true })
   modelo: string | null;
 
+  @Column({ type: 'int', default: 1080 })
+  video_resolucion: number;
+
+  @Column({ type: 'int', default: 20 })
+  video_fps: number;
+
+  @Column({ type: 'int', default: 2500 })
+  video_bitrate_kbps: number;
+
+  @Column({ type: 'varchar', length: 20, default: 'veryfast' })
+  video_preset: string;
+
   @CreateDateColumn()
   creado_en: Date;
 }

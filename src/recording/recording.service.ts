@@ -40,12 +40,16 @@ export class RecordingService implements OnModuleDestroy {
   async startRecording(producers: types.Producer[], streamerId: string, transmisionId?: number, userId?: number) {
     if (producers.length === 0) return;
 
+    let targetFps = 20;
     if (transmisionId) {
       const t = await this.transmisionesService.findById(transmisionId);
       // Solo las cámaras RTSP validan grabacion_activa. Las webcams graban a petición del usuario.
       if (t.tipo_origen === 'RTSP' && t.grabacion_activa === 0) {
         this.logger.log(`Grabación deshabilitada (DVR OFF) para la transmisión ${transmisionId}`);
         return;
+      }
+      if (t?.video_fps) {
+        targetFps = Number(t.video_fps);
       }
     }
 
@@ -129,7 +133,7 @@ export class RecordingService implements OnModuleDestroy {
           sdpLines.push(`a=rtpmap:${pt} ${codecName}/${clockRate}/${channels}`);
         } else {
           sdpLines.push(`a=rtpmap:${pt} ${codecName}/${clockRate}`);
-          sdpLines.push('a=framerate:30');
+          sdpLines.push(`a=framerate:${targetFps}`);
           const fmtpParams: string[] = [];
           for (const [key, value] of Object.entries(rtpParameters.codecs[0].parameters || {})) {
             fmtpParams.push(`${key}=${value}`);
@@ -178,13 +182,15 @@ export class RecordingService implements OnModuleDestroy {
         '-map', '0:a?',
         '-c:v', 'copy',
         '-c:a', 'aac',
+        '-b:a', '128k',
+        '-ar', '48000',
         '-strict', 'experimental',
         '-f', 'segment',
         '-segment_time', '900', // 15 minutos en segundos
         '-segment_format', 'mp4',
+        '-segment_format_options', 'movflags=frag_keyframe+empty_moov+default_base_moof',
         '-reset_timestamps', '1',
         '-strftime', '1',
-        '-movflags', 'frag_keyframe+empty_moov',
         '-y'
       ])
       .on('start', (cmd) => this.logger.log(`FFmpeg started: ${cmd}`))

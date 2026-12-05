@@ -23,7 +23,8 @@ export const config = {
           'packetization-mode': 1,
           'profile-level-id': '42e01f',
           'level-asymmetry-allowed': 1,
-          'x-google-start-bitrate': 1000,
+          'x-google-start-bitrate': 2500,
+          'x-google-max-bitrate': 6000,
         },
       },
     ] as types.RtpCodecCapability[],
@@ -38,7 +39,7 @@ export const config = {
     enableUdp: true,
     enableTcp: true,
     preferUdp: true,
-    initialAvailableOutgoingBitrate: 1000000,
+    initialAvailableOutgoingBitrate: 2500000,
   },
   plainTransport: {
     listenIp: { ip: process.env.LISTEN_IP || '127.0.0.1' },

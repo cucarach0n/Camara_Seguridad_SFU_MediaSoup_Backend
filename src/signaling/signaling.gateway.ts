@@ -418,7 +418,8 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
             rtspUrl: transmision.url_rtsp,
             videoPort: streamInfo.videoTransport.tuple.localPort,
             audioPort: streamInfo.audioTransport ? streamInfo.audioTransport.tuple.localPort : 0,
-            backendIp: listenIp
+            backendIp: listenIp,
+            videoConfig: this.transmisionesService.extractVideoConfig(transmision),
           });
         }
       } catch (e) {
@@ -429,24 +430,29 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     return true;
   }
 
+  private mapRtspCameraForClient(t: any) {
+    return {
+      id: t.id.toString(),
+      name: t.nombre,
+      rtspUrl: t.url_rtsp,
+      isOnline: this.rtspCamerasStatus.get(t.id.toString()) || false,
+      isLive: this.rtspStreams.has(t.id.toString()),
+      grabacion_activa: t.grabacion_activa === 1,
+      onvifHabilitado: t.onvif_habilitado === 1,
+      soportaPtz: t.soporta_ptz === 1,
+      fabricante: t.fabricante,
+      modelo: t.modelo,
+      videoConfig: this.transmisionesService.extractVideoConfig(t),
+    };
+  }
+
   @SubscribeMessage('get-rtsp-cameras')
   async handleGetRtspCameras(@ConnectedSocket() client: Socket) {
     if (client.data?.user) {
       try {
         const transList = await this.transmisionesService.getList(client.data.user.id, client.data.user.rol);
         const rtspList = transList.filter(t => t.tipo_origen === 'RTSP');
-        return rtspList.map(t => ({
-          id: t.id.toString(),
-          name: t.nombre,
-          rtspUrl: t.url_rtsp,
-          isOnline: this.rtspCamerasStatus.get(t.id.toString()) || false,
-          isLive: this.rtspStreams.has(t.id.toString()),
-          grabacion_activa: t.grabacion_activa === 1,
-          onvifHabilitado: t.onvif_habilitado === 1,
-          soportaPtz: t.soporta_ptz === 1,
-          fabricante: t.fabricante,
-          modelo: t.modelo,
-        }));
+        return rtspList.map(t => this.mapRtspCameraForClient(t));
       } catch(e) {}
     }
     return [];
@@ -552,7 +558,8 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         rtspUrl: transmision.url_rtsp,
         videoPort: videoTransport.tuple.localPort,
         audioPort: audioTransport.tuple.localPort,
-        backendIp: listenIp
+        backendIp: listenIp,
+        videoConfig: this.transmisionesService.extractVideoConfig(transmision),
       }, (ack: any) => {
         clearTimeout(timeout);
         this.logger.log(`Respuesta DIRECTA del gateway local para ${cameraId}: ${JSON.stringify(ack)}`);
@@ -862,19 +869,45 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       try {
         const transList = await this.transmisionesService.getList(client.data.user.id, client.data.user.rol);
         const rtspList = transList.filter(t => t.tipo_origen === 'RTSP');
-        client.emit('rtsp-cameras-updated', rtspList.map(t => ({
-          id: t.id.toString(),
-          name: t.nombre,
-          rtspUrl: t.url_rtsp,
-          isOnline: this.rtspCamerasStatus.get(t.id.toString()) || false,
-          isLive: this.rtspStreams.has(t.id.toString()),
-          grabacion_activa: t.grabacion_activa === 1,
-          onvifHabilitado: t.onvif_habilitado === 1,
-          soportaPtz: t.soporta_ptz === 1,
-          fabricante: t.fabricante,
-          modelo: t.modelo,
-        })));
+        client.emit('rtsp-cameras-updated', rtspList.map(t => this.mapRtspCameraForClient(t)));
       } catch(e) {}
+    }
+  }
+
+  @SubscribeMessage('restart-camera-stream')
+  async handleRestartCameraStream(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { cameraId: string },
+  ) {
+    const user = client.data?.user;
+    if (!user || !data?.cameraId) return { success: false };
+
+    try {
+      const transmision = await this.transmisionesService.findByCameraId(data.cameraId);
+      if (!transmision) return { success: false };
+      if (user.rol !== 'ADMIN' && transmision.user_id !== user.id) {
+        return { success: false, error: 'No autorizado' };
+      }
+
+      const camIdStr = String(data.cameraId);
+      if (this.rtspStreams.has(camIdStr)) {
+        this.logger.log(`Reiniciando stream de cámara ${camIdStr} para aplicar nueva configuración de calidad...`);
+        await this.stopRtspStream(camIdStr, false);
+
+        if (Number(transmision.grabacion_activa) === 1) {
+          setTimeout(() => {
+            this.internalStartCameraStream(camIdStr).catch((e) =>
+              this.logger.error(`Error reiniciando stream DVR de cámara ${camIdStr}: ${e.message}`),
+            );
+          }, 1500);
+        }
+      } else {
+        await this.broadcastCameras();
+      }
+      return { success: true };
+    } catch (e) {
+      this.logger.error(`Error en restart-camera-stream: ${(e as Error).message}`);
+      return { success: false, error: (e as Error).message };
     }
   }
 

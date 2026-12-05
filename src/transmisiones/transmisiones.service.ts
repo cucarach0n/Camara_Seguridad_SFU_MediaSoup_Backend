@@ -1,8 +1,18 @@
 import { Injectable, Logger, NotFoundException, ForbiddenException, BadRequestException, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { IsString, IsNotEmpty, IsEnum, IsOptional, IsNumber, IsBoolean } from 'class-validator';
+import { IsString, IsNotEmpty, IsEnum, IsOptional, IsNumber, IsBoolean, IsIn, Min, Max } from 'class-validator';
 import { Transmision } from './entities/transmision.entity';
+
+export const ALLOWED_VIDEO_RESOLUTIONS = [0, 480, 720, 1080, 1440] as const;
+export const ALLOWED_VIDEO_PRESETS = ['ultrafast', 'superfast', 'veryfast'] as const;
+
+export interface VideoQualityConfig {
+  resolution: number;
+  fps: number;
+  bitrateKbps: number;
+  preset: string;
+}
 
 export class CreateTransmisionDto {
   @IsEnum(['NAVEGADOR', 'RTSP']) tipo_origen: 'NAVEGADOR' | 'RTSP';
@@ -18,6 +28,17 @@ export class CreateTransmisionDto {
   @IsOptional() soporta_ptz?: number | boolean;
   @IsString() @IsOptional() fabricante?: string;
   @IsString() @IsOptional() modelo?: string;
+  @IsNumber() @IsIn(ALLOWED_VIDEO_RESOLUTIONS) @IsOptional() video_resolucion?: number;
+  @IsNumber() @Min(10) @Max(30) @IsOptional() video_fps?: number;
+  @IsNumber() @Min(500) @Max(6000) @IsOptional() video_bitrate_kbps?: number;
+  @IsString() @IsIn(ALLOWED_VIDEO_PRESETS) @IsOptional() video_preset?: string;
+}
+
+export class UpdateCalidadDto {
+  @IsNumber() @IsIn(ALLOWED_VIDEO_RESOLUTIONS) video_resolucion: number;
+  @IsNumber() @Min(10) @Max(30) video_fps: number;
+  @IsNumber() @Min(500) @Max(6000) video_bitrate_kbps: number;
+  @IsString() @IsIn(ALLOWED_VIDEO_PRESETS) video_preset: string;
 }
 
 @Injectable()
@@ -44,6 +65,10 @@ export class TransmisionesService implements OnModuleInit {
       { name: 'soporta_ptz', ddl: 'TINYINT DEFAULT 0' },
       { name: 'fabricante', ddl: 'VARCHAR(100) NULL' },
       { name: 'modelo', ddl: 'VARCHAR(100) NULL' },
+      { name: 'video_resolucion', ddl: 'INT NOT NULL DEFAULT 1080' },
+      { name: 'video_fps', ddl: 'INT NOT NULL DEFAULT 20' },
+      { name: 'video_bitrate_kbps', ddl: 'INT NOT NULL DEFAULT 2500' },
+      { name: 'video_preset', ddl: "VARCHAR(20) NOT NULL DEFAULT 'veryfast'" },
     ];
 
     try {
@@ -63,7 +88,43 @@ export class TransmisionesService implements OnModuleInit {
     }
   }
 
+  private sanitizeVideoConfig(input: {
+    video_resolucion?: number;
+    video_fps?: number;
+    video_bitrate_kbps?: number;
+    video_preset?: string;
+  }): {
+    video_resolucion: number;
+    video_fps: number;
+    video_bitrate_kbps: number;
+    video_preset: string;
+  } {
+    const rawRes = Number(input.video_resolucion);
+    const video_resolucion = (ALLOWED_VIDEO_RESOLUTIONS as readonly number[]).includes(rawRes) ? rawRes : 1080;
+
+    const rawFps = Math.round(Number(input.video_fps) || 20);
+    const video_fps = Math.max(10, Math.min(30, rawFps));
+
+    const rawBitrate = Math.round(Number(input.video_bitrate_kbps) || 2500);
+    const video_bitrate_kbps = Math.max(500, Math.min(6000, rawBitrate));
+
+    const rawPreset = String(input.video_preset || 'veryfast');
+    const video_preset = (ALLOWED_VIDEO_PRESETS as readonly string[]).includes(rawPreset) ? rawPreset : 'veryfast';
+
+    return { video_resolucion, video_fps, video_bitrate_kbps, video_preset };
+  }
+
+  extractVideoConfig(t: Transmision): VideoQualityConfig {
+    return {
+      resolution: t.video_resolucion ?? 1080,
+      fps: t.video_fps ?? 20,
+      bitrateKbps: t.video_bitrate_kbps ?? 2500,
+      preset: t.video_preset || 'veryfast',
+    };
+  }
+
   async registrar(dto: CreateTransmisionDto, userId: number): Promise<Transmision> {
+    const quality = this.sanitizeVideoConfig(dto);
     const t = this.repo.create({
       user_id: userId,
       tipo_origen: dto.tipo_origen,
@@ -81,8 +142,24 @@ export class TransmisionesService implements OnModuleInit {
       soporta_ptz: dto.soporta_ptz ? 1 : 0,
       fabricante: dto.fabricante ?? null,
       modelo: dto.modelo ?? null,
+      ...quality,
     });
     return this.repo.save(t);
+  }
+
+  async actualizarCalidad(
+    id: number,
+    userId: number,
+    rol: string,
+    dto: UpdateCalidadDto,
+  ): Promise<Transmision> {
+    const t = await this.findById(id);
+    if (rol !== 'ADMIN' && t.user_id !== userId) {
+      throw new ForbiddenException('No tienes permiso sobre esta transmisión');
+    }
+    const quality = this.sanitizeVideoConfig(dto);
+    await this.repo.update(id, quality);
+    return this.findById(id);
   }
 
   async getList(userId: number, rol: string): Promise<Transmision[]> {

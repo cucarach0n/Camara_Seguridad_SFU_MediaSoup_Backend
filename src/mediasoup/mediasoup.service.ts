@@ -37,8 +37,32 @@ export class MediasoupService implements OnModuleInit {
   }
 
   async createWebRtcTransport(): Promise<types.WebRtcTransport> {
+    const udpBufferBytes = 4 * 1024 * 1024; // 4 MB para absorber keyframes 1080p sin descartes UDP en Windows
+    const listenInfos: types.TransportListenInfo[] = [];
+
+    for (const listenIp of config.webRtcTransport.listenIps) {
+      if (config.webRtcTransport.enableUdp) {
+        listenInfos.push({
+          protocol: 'udp',
+          ip: listenIp.ip,
+          announcedAddress: listenIp.announcedIp,
+          recvBufferSize: udpBufferBytes,
+          sendBufferSize: udpBufferBytes,
+        });
+      }
+      if (config.webRtcTransport.enableTcp) {
+        listenInfos.push({
+          protocol: 'tcp',
+          ip: listenIp.ip,
+          announcedAddress: listenIp.announcedIp,
+          recvBufferSize: udpBufferBytes,
+          sendBufferSize: udpBufferBytes,
+        });
+      }
+    }
+
     const transport = await this.router.createWebRtcTransport({
-      listenIps: config.webRtcTransport.listenIps,
+      listenInfos,
       enableUdp: config.webRtcTransport.enableUdp,
       enableTcp: config.webRtcTransport.enableTcp,
       preferUdp: config.webRtcTransport.preferUdp,
@@ -57,8 +81,14 @@ export class MediasoupService implements OnModuleInit {
   }
 
   async createPlainTransport(options?: Partial<types.PlainTransportOptions>): Promise<types.PlainTransport> {
+    const udpBufferBytes = 4 * 1024 * 1024; // 4 MB para evitar pérdida de ráfagas IDR 1080p desde FFmpeg
     const plainTransportOptions: any = {
-      listenIp: config.plainTransport.listenIp,
+      listenInfo: {
+        protocol: 'udp',
+        ip: config.plainTransport.listenIp.ip,
+        recvBufferSize: udpBufferBytes,
+        sendBufferSize: udpBufferBytes,
+      },
       rtcpMux: false,
       comedia: false,
       ...options,

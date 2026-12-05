@@ -18,7 +18,11 @@ export class RtpProxy {
   private lastPacketTime: number = Date.now();
 
   constructor(private targetPort: number, private targetIp: string = '127.0.0.1') {
-    this.server = dgram.createSocket('udp4');
+    this.server = dgram.createSocket({
+      type: 'udp4',
+      recvBufferSize: 4 * 1024 * 1024,
+      sendBufferSize: 4 * 1024 * 1024,
+    });
     
     this.server.on('message', (msg, rinfo) => {
       // Ignore packets from FFmpeg itself
