@@ -31,6 +31,11 @@ export class DeteccionesController {
     @Query('transmisionId') transmisionId?: string,
     @Query('categoria') categoria?: string,
     @Query('clase') clase?: string,
+    @Query('riesgo') riesgo?: string,
+    @Query('q') q?: string,
+    @Query('ocultarFalsas') ocultarFalsas?: string,
+    @Query('soloConGemini') soloConGemini?: string,
+    @Query('order') order?: string,
     @Query('limit') limit?: string,
   ) {
     return this.service.listar(req.user.id, req.user.rol, {
@@ -38,6 +43,11 @@ export class DeteccionesController {
       transmisionId: transmisionId ? parseInt(transmisionId, 10) : undefined,
       categoria,
       clase,
+      riesgo,
+      q,
+      ocultarFalsas: ocultarFalsas === 'true' || ocultarFalsas === '1',
+      soloConGemini: soloConGemini === 'true' || soloConGemini === '1',
+      order: order?.toLowerCase() === 'desc' ? 'DESC' : 'ASC',
       limit: limit ? parseInt(limit, 10) : undefined,
     });
   }

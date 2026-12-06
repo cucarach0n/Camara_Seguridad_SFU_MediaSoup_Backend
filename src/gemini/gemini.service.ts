@@ -11,7 +11,7 @@ import { Repository } from 'typeorm';
 import { GoogleGenAI, Type, FunctionDeclaration, ThinkingLevel } from '@google/genai';
 import sharp from 'sharp';
 import * as fs from 'fs';
-import { DeteccionIa, GeminiRiesgo } from '../detecciones/entities/deteccion-ia.entity';
+import { DeteccionIa, CategoriaDeteccion, GeminiRiesgo } from '../detecciones/entities/deteccion-ia.entity';
 import { Transmision } from '../transmisiones/entities/transmision.entity';
 import { GeminiUsoLog, GeminiUsoTipo } from './entities/gemini-uso-log.entity';
 import { GoogleDriveService } from '../google-drive/google-drive.service';
@@ -34,6 +34,11 @@ export interface GeminiEnrichedEvent {
   deteccionId: number;
   cameraId: string;
   userId: number;
+  categoria: CategoriaDeteccion;
+  clase: string;
+  detectadoEn: string;
+  confianza: number;
+  cantidad: number;
   falsaAlarma: boolean;
   riesgo: GeminiRiesgo;
   resumen: string;
@@ -343,6 +348,14 @@ export class GeminiService {
         deteccionId: Number(det.id),
         cameraId: job.cameraId,
         userId: job.userId,
+        categoria: det.categoria,
+        clase: det.clase,
+        detectadoEn:
+          det.detectado_en instanceof Date
+            ? det.detectado_en.toISOString()
+            : new Date(det.detectado_en).toISOString(),
+        confianza: Number(det.confianza),
+        cantidad: Number(det.cantidad || 1),
         falsaAlarma: result.falsaAlarma,
         riesgo: result.riesgo,
         resumen: result.resumen,

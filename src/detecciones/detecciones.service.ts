@@ -413,6 +413,8 @@ export class DeteccionesService {
       riesgo?: string;
       q?: string;
       ocultarFalsas?: boolean;
+      soloConGemini?: boolean;
+      order?: 'ASC' | 'DESC';
       limit?: number;
     },
   ) {
@@ -420,7 +422,7 @@ export class DeteccionesService {
       .createQueryBuilder('d')
       .leftJoinAndSelect('d.transmision', 't')
       .leftJoinAndSelect('d.usuario', 'u')
-      .orderBy('d.detectado_en', 'ASC');
+      .orderBy('d.detectado_en', filtros.order === 'DESC' ? 'DESC' : 'ASC');
 
     if (rol !== 'ADMIN') {
       qb.andWhere('d.user_id = :userId', { userId });
@@ -451,6 +453,12 @@ export class DeteccionesService {
 
     if (filtros.ocultarFalsas) {
       qb.andWhere('(d.gemini_falsa_alarma IS NULL OR d.gemini_falsa_alarma = 0)');
+    }
+
+    if (filtros.soloConGemini) {
+      qb.andWhere("d.gemini_estado = 'procesado'");
+      qb.andWhere('d.gemini_resumen IS NOT NULL');
+      qb.andWhere("TRIM(d.gemini_resumen) <> ''");
     }
 
     if (filtros.q && filtros.q.trim()) {
