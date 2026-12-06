@@ -402,6 +402,31 @@ export class DeteccionesService {
     };
   }
 
+  private serializeTimelineDeteccion(d: DeteccionIa) {
+    const camNombre = d.transmision?.nombre || d.camara_nombre || null;
+    const camEliminada = d.transmision ? Number(d.transmision.eliminada) === 1 : !d.transmision_id;
+
+    return {
+      id: Number(d.id),
+      transmision_id: d.transmision_id,
+      transmision_nombre: camNombre,
+      camara_eliminada: camEliminada,
+      grabacion_id: d.grabacion_id,
+      clase: d.clase,
+      categoria: d.categoria,
+      confianza: Number(d.confianza),
+      snapshot_ruta: d.snapshot_ruta,
+      tiene_imagen: Boolean(d.snapshot_ruta || d.url_drive || d.drive_file_id),
+      gemini_falsa_alarma: d.gemini_falsa_alarma === null || d.gemini_falsa_alarma === undefined
+        ? null
+        : Number(d.gemini_falsa_alarma) === 1,
+      gemini_riesgo: d.gemini_riesgo,
+      gemini_resumen: d.gemini_resumen,
+      detectado_en: d.detectado_en,
+      segundo_offset: d.segundo_offset,
+    };
+  }
+
   async listar(
     userId: number,
     rol: string,
@@ -416,13 +441,71 @@ export class DeteccionesService {
       soloConGemini?: boolean;
       order?: 'ASC' | 'DESC';
       limit?: number;
+      fields?: 'timeline' | 'full';
     },
   ) {
+    const isTimeline = filtros.fields === 'timeline';
     const qb = this.repo
       .createQueryBuilder('d')
-      .leftJoinAndSelect('d.transmision', 't')
-      .leftJoinAndSelect('d.usuario', 'u')
+      .leftJoin('d.transmision', 't')
       .orderBy('d.detectado_en', filtros.order === 'DESC' ? 'DESC' : 'ASC');
+
+    if (isTimeline) {
+      qb.select([
+        'd.id',
+        'd.transmision_id',
+        'd.camara_nombre',
+        'd.grabacion_id',
+        'd.clase',
+        'd.categoria',
+        'd.confianza',
+        'd.snapshot_ruta',
+        'd.subido_drive',
+        'd.url_drive',
+        'd.drive_file_id',
+        'd.gemini_falsa_alarma',
+        'd.gemini_riesgo',
+        'd.gemini_resumen',
+        'd.detectado_en',
+        'd.segundo_offset',
+        't.id',
+        't.nombre',
+        't.eliminada',
+      ]);
+    } else {
+      qb.leftJoin('d.usuario', 'u').select([
+        'd.id',
+        'd.user_id',
+        'd.transmision_id',
+        'd.camara_nombre',
+        'd.grabacion_id',
+        'd.clase',
+        'd.categoria',
+        'd.confianza',
+        'd.cantidad',
+        'd.bbox_json',
+        'd.snapshot_ruta',
+        'd.subido_drive',
+        'd.url_drive',
+        'd.drive_file_id',
+        'd.tamanio_bytes',
+        'd.gemini_estado',
+        'd.gemini_falsa_alarma',
+        'd.gemini_riesgo',
+        'd.gemini_resumen',
+        'd.gemini_detalle',
+        'd.gemini_etiquetas',
+        'd.gemini_modelo',
+        'd.detectado_en',
+        'd.fin_en',
+        'd.segundo_offset',
+        't.id',
+        't.nombre',
+        't.eliminada',
+        'u.id',
+        'u.username',
+      ]);
+    }
 
     if (rol !== 'ADMIN') {
       qb.andWhere('d.user_id = :userId', { userId });
@@ -473,7 +556,9 @@ export class DeteccionesService {
     qb.take(limit);
 
     const rows = await qb.getMany();
-    return rows.map((r) => this.serializeDeteccion(r));
+    return isTimeline
+      ? rows.map((r) => this.serializeTimelineDeteccion(r))
+      : rows.map((r) => this.serializeDeteccion(r));
   }
 
   async listarGaleria(
@@ -593,16 +678,47 @@ export class DeteccionesService {
   }
 
   async listarPorGrabacion(grabacionId: number, userId: number, rol: string) {
-    const grab = await this.grabacionesRepo.findOne({ where: { id: grabacionId } });
+    const grab = await this.grabacionesRepo.findOne({
+      where: { id: grabacionId },
+      select: {
+        id: true,
+        user_id: true,
+        transmision_id: true,
+        creado_en: true,
+        duracion_segundos: true,
+      },
+    });
     if (!grab) throw new NotFoundException(`Grabación ${grabacionId} no encontrada`);
     if (rol !== 'ADMIN' && grab.user_id !== userId) {
       throw new ForbiddenException('No tienes permiso sobre esta grabación');
     }
 
+    const selectFields = [
+      'd.id',
+      'd.transmision_id',
+      'd.camara_nombre',
+      'd.grabacion_id',
+      'd.clase',
+      'd.categoria',
+      'd.confianza',
+      'd.snapshot_ruta',
+      'd.subido_drive',
+      'd.url_drive',
+      'd.drive_file_id',
+      'd.gemini_falsa_alarma',
+      'd.gemini_riesgo',
+      'd.gemini_resumen',
+      'd.detectado_en',
+      'd.segundo_offset',
+      't.id',
+      't.nombre',
+      't.eliminada',
+    ];
+
     const qb = this.repo
       .createQueryBuilder('d')
-      .leftJoinAndSelect('d.transmision', 't')
-      .leftJoinAndSelect('d.usuario', 'u')
+      .leftJoin('d.transmision', 't')
+      .select(selectFields)
       .where('d.grabacion_id = :grabacionId', { grabacionId })
       .orderBy('d.detectado_en', 'ASC');
 
@@ -615,8 +731,8 @@ export class DeteccionesService {
       const end = new Date(start.getTime() + (dur + 2) * 1000);
       rows = await this.repo
         .createQueryBuilder('d')
-        .leftJoinAndSelect('d.transmision', 't')
-        .leftJoinAndSelect('d.usuario', 'u')
+        .leftJoin('d.transmision', 't')
+        .select(selectFields)
         .where('d.transmision_id = :tId', { tId: grab.transmision_id })
         .andWhere('d.detectado_en >= :start AND d.detectado_en <= :end', { start, end })
         .orderBy('d.detectado_en', 'ASC')
@@ -629,11 +745,20 @@ export class DeteccionesService {
       }
     }
 
-    return rows.map((r) => this.serializeDeteccion(r));
+    return rows.map((r) => this.serializeTimelineDeteccion(r));
   }
 
   async obtenerImagenAutorizada(id: number, userId: number, rol: string) {
-    const det = await this.repo.findOne({ where: { id } });
+    const det = await this.repo.findOne({
+      where: { id },
+      select: {
+        id: true,
+        user_id: true,
+        snapshot_ruta: true,
+        drive_file_id: true,
+        url_drive: true,
+      },
+    });
     if (!det) throw new NotFoundException(`Detección ${id} no encontrada`);
     if (rol !== 'ADMIN' && det.user_id !== userId) {
       throw new ForbiddenException('No tienes permiso sobre esta imagen');
@@ -643,7 +768,8 @@ export class DeteccionesService {
     if (det.snapshot_ruta) {
       try {
         const candidate = resolveRecordingPath(det.snapshot_ruta);
-        if (fs.existsSync(candidate)) {
+        const st = await fs.promises.stat(candidate).catch(() => null);
+        if (st && st.isFile()) {
           localPath = candidate;
         }
       } catch {

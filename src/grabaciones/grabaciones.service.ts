@@ -50,22 +50,140 @@ export class GrabacionesService {
       .getMany();
   }
 
-  async getList(userId: number, rol: string): Promise<Grabacion[]> {
+  private createLightweightListQuery(userId: number, rol: string) {
     const query = this.repo.createQueryBuilder('g')
-      .leftJoinAndSelect('g.usuario', 'u')
-      .leftJoinAndSelect('g.transmision', 't')
+      .leftJoin('g.transmision', 't')
+      .select([
+        'g.id',
+        'g.user_id',
+        'g.transmision_id',
+        'g.camara_nombre',
+        'g.nombre_archivo',
+        'g.duracion_segundos',
+        'g.tamanio_bytes',
+        'g.subido_drive',
+        'g.url_drive',
+        'g.creado_en',
+        't.id',
+        't.nombre',
+        't.eliminada',
+      ])
       .orderBy('g.creado_en', 'DESC');
 
     if (rol !== 'ADMIN') {
       query.where('g.user_id = :userId', { userId });
     }
+    return query;
+  }
+
+  async getList(userId: number, rol: string, fecha?: string): Promise<Grabacion[]> {
+    const query = this.createLightweightListQuery(userId, rol);
+
+    if (fecha && /^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
+      query.andWhere('g.creado_en >= :inicio AND g.creado_en <= :fin', {
+        inicio: `${fecha} 00:00:00`,
+        fin: `${fecha} 23:59:59`,
+      });
+    }
+
     return query.getMany();
+  }
+
+  async getCalendarSummary(
+    userId: number,
+    rol: string,
+    mes?: string,
+    includeLatest = false,
+  ): Promise<{
+    latestDate: string | null;
+    month: string | null;
+    days: Array<{ fecha: string; clipsCount: number; sourcesCount: number }>;
+    recordings?: Grabacion[];
+  }> {
+    const latestQb = this.repo.createQueryBuilder('g')
+      .select("DATE_FORMAT(MAX(g.creado_en), '%Y-%m-%d')", 'latestDate');
+
+    if (rol !== 'ADMIN') {
+      latestQb.where('g.user_id = :userId', { userId });
+    }
+
+    const latestRow = await latestQb.getRawOne<{ latestDate: string | null }>();
+    const latestDate = latestRow?.latestDate || null;
+
+    if (!latestDate) {
+      return {
+        latestDate: null,
+        month: mes && /^\d{4}-\d{2}$/.test(mes) ? mes : null,
+        days: [],
+        ...(includeLatest ? { recordings: [] } : {}),
+      };
+    }
+
+    const targetMonth = mes && /^\d{4}-\d{2}$/.test(mes) ? mes : latestDate.slice(0, 7);
+    const [yearNum, monthNum] = targetMonth.split('-').map(Number);
+    const monthStart = `${targetMonth}-01 00:00:00`;
+    const nextYear = monthNum === 12 ? yearNum + 1 : yearNum;
+    const nextMonth = monthNum === 12 ? 1 : monthNum + 1;
+    const nextMonthStart = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01 00:00:00`;
+
+    const daysQb = this.repo.createQueryBuilder('g')
+      .select("DATE_FORMAT(g.creado_en, '%Y-%m-%d')", 'fecha')
+      .addSelect('COUNT(*)', 'clipsCount')
+      .addSelect(
+        "COUNT(DISTINCT COALESCE(CONCAT('cam_', g.transmision_id), CONCAT('web_', g.user_id)))",
+        'sourcesCount',
+      )
+      .where('g.creado_en >= :monthStart AND g.creado_en < :nextMonthStart', {
+        monthStart,
+        nextMonthStart,
+      })
+      .groupBy("DATE_FORMAT(g.creado_en, '%Y-%m-%d')")
+      .orderBy('fecha', 'DESC');
+
+    if (rol !== 'ADMIN') {
+      daysQb.andWhere('g.user_id = :userId', { userId });
+    }
+
+    const [rawDays, latestRecordings] = await Promise.all([
+      daysQb.getRawMany<{ fecha: string; clipsCount: string; sourcesCount: string }>(),
+      includeLatest ? this.getList(userId, rol, latestDate) : Promise.resolve(undefined),
+    ]);
+
+    const days = rawDays
+      .filter((r) => Boolean(r.fecha))
+      .map((r) => ({
+        fecha: r.fecha,
+        clipsCount: Number(r.clipsCount) || 0,
+        sourcesCount: Number(r.sourcesCount) || 0,
+      }));
+
+    return {
+      latestDate,
+      month: targetMonth,
+      days,
+      ...(includeLatest ? { recordings: latestRecordings || [] } : {}),
+    };
   }
 
   async getById(id: number, userId: number, rol: string): Promise<Grabacion> {
     const query = this.repo.createQueryBuilder('g')
-      .leftJoinAndSelect('g.usuario', 'u')
-      .leftJoinAndSelect('g.transmision', 't')
+      .leftJoin('g.transmision', 't')
+      .select([
+        'g.id',
+        'g.user_id',
+        'g.transmision_id',
+        'g.camara_nombre',
+        'g.nombre_archivo',
+        'g.ruta_archivo',
+        'g.duracion_segundos',
+        'g.tamanio_bytes',
+        'g.subido_drive',
+        'g.url_drive',
+        'g.creado_en',
+        't.id',
+        't.nombre',
+        't.eliminada',
+      ])
       .where('g.id = :id', { id });
 
     if (rol !== 'ADMIN') {

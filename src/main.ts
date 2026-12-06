@@ -2,6 +2,8 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import * as dotenv from 'dotenv';
+import * as zlib from 'zlib';
+import type { Request, Response, NextFunction } from 'express';
 import { join } from 'path';
 
 dotenv.config();
@@ -13,6 +15,43 @@ if (process.platform !== 'win32') {
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
+
+  // Compresión gzip ligera para respuestas JSON (>= 1 KB) sin interferir con streams binarios (video/imagen)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (!acceptEncoding.includes('gzip')) {
+      return next();
+    }
+
+    const originalJson = res.json.bind(res);
+    res.json = ((body: any) => {
+      try {
+        const rawBuf = Buffer.from(JSON.stringify(body), 'utf8');
+        if (rawBuf.length < 1024 || res.headersSent) {
+          return originalJson(body);
+        }
+        zlib.gzip(rawBuf, (err, compressed) => {
+          if (res.headersSent) return;
+          if (err || compressed.length >= rawBuf.length) {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Content-Length', String(rawBuf.length));
+            res.end(rawBuf);
+            return;
+          }
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.vary('Accept-Encoding');
+          res.setHeader('Content-Length', String(compressed.length));
+          res.end(compressed);
+        });
+        return res;
+      } catch {
+        return originalJson(body);
+      }
+    }) as any;
+
+    next();
+  });
   
   // Agregar prefijo global para todas las rutas del API (soluciona colisión con Frontend)
   app.setGlobalPrefix('api');

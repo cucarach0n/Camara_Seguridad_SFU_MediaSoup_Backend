@@ -1,4 +1,4 @@
-import { Controller, Get, Delete, Param, Request, UseGuards, ParseIntPipe, Res, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Delete, Param, Query, Request, UseGuards, ParseIntPipe, Res, HttpStatus } from '@nestjs/common';
 import { GrabacionesService } from './grabaciones.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import * as fs from 'fs';
@@ -43,8 +43,18 @@ export class GrabacionesController {
   }
 
   @Get()
-  listar(@Request() req) {
-    return this.service.getList(req.user.id, req.user.rol);
+  listar(@Request() req, @Query('fecha') fecha?: string) {
+    return this.service.getList(req.user.id, req.user.rol, fecha);
+  }
+
+  @Get('calendario')
+  calendario(
+    @Request() req,
+    @Query('mes') mes?: string,
+    @Query('includeLatest') includeLatest?: string,
+  ) {
+    const withLatest = includeLatest === '1' || includeLatest === 'true';
+    return this.service.getCalendarSummary(req.user.id, req.user.rol, mes, withLatest);
   }
 
   @Get(':id')
@@ -65,11 +75,11 @@ export class GrabacionesController {
       const record = await this.getCachedRecord(id, req.user.id, req.user.rol);
 
       const localPath = resolveRecordingPath(record.ruta_archivo, record.nombre_archivo);
+      const localStat = await fs.promises.stat(localPath).catch(() => null);
 
-      if (fs.existsSync(localPath)) {
+      if (localStat && localStat.isFile()) {
         // Stream local file con rangos acotados y liberación segura de stream
-        const stat = fs.statSync(localPath);
-        const fileSize = stat.size;
+        const fileSize = localStat.size;
         const range = req.headers.range;
         const contentType = record.nombre_archivo.endsWith('.webm') ? 'video/webm' : 'video/mp4';
 

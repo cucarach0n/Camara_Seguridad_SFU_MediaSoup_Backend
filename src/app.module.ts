@@ -61,6 +61,9 @@ import { SeedService } from './seed/seed.service';
       entities: [Usuario, Gateway, Transmision, Grabacion, Log, DeteccionIa, GeminiUsoLog],
       synchronize: false,
       timezone: 'local',
+      extra: {
+        connectionLimit: +(process.env.DB_POOL_LIMIT || 25),
+      },
     }),
 
     // Repositorio del SeedService (necesita acceso a Usuario)
