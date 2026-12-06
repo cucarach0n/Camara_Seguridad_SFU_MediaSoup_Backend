@@ -25,7 +25,12 @@ import { DeteccionesService } from '../detecciones/detecciones.service';
 import type { IncomingAiDetectionPayload } from '../detecciones/detecciones.service';
 import { GeminiService } from '../gemini/gemini.service';
 
-@WebSocketGateway({ cors: true })
+@WebSocketGateway({
+  cors: true,
+  pingInterval: 25000,
+  pingTimeout: 60000,
+  maxHttpBufferSize: 5e6,
+})
 export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer()
   server: Server;
@@ -51,10 +56,27 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   private pendingStopTimers: Map<string, NodeJS.Timeout> = new Map();
   private pendingDvrTimers: Map<string, NodeJS.Timeout> = new Map();
   private pendingReconnectTimers: Map<string, NodeJS.Timeout> = new Map();
+  private gatewayDisconnectTimers: Map<string, NodeJS.Timeout> = new Map();
   private startingStreams: Map<string, Promise<any>> = new Map();
   private streamGenerations: Map<string, number> = new Map();
   private reconnectAttempts: Map<string, { count: number; lastFailAt: number }> = new Map();
   private readonly VIEWER_GRACE_PERIOD_MS = 8000;
+  private readonly GATEWAY_DISCONNECT_GRACE_MS = 15000;
+
+  private isGatewayConnected(gatewayId: string): boolean {
+    for (const gw of this.gateways.values()) {
+      if (gw.gatewayId === gatewayId) return true;
+    }
+    return false;
+  }
+
+  private clearGatewayDisconnectTimer(gatewayId: string) {
+    const timer = this.gatewayDisconnectTimers.get(gatewayId);
+    if (timer) {
+      clearTimeout(timer);
+      this.gatewayDisconnectTimers.delete(gatewayId);
+    }
+  }
 
   private clearPendingStop(cameraId: string) {
     const timer = this.pendingStopTimers.get(cameraId);
@@ -156,26 +178,37 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       // Enviar lista filtrada por rol de usuario
       this.broadcastCamerasToUser(client);
     } else {
+      const gatewayId = client.data.gatewayId;
+      const hadPendingDisconnect = this.gatewayDisconnectTimers.has(gatewayId);
+      this.clearGatewayDisconnectTimer(gatewayId);
+
       // Es un gateway. Lo marcamos en la BD como conectado
       this.gatewaysDbService.marcarConectado(client.data.gatewayDbId, 1);
-      this.gateways.set(client.id, { gatewayId: client.data.gatewayId, cameras: [] }); // cameras ya no se usa localmente, viene de BD
+      this.gateways.set(client.id, { gatewayId, cameras: [] }); // cameras ya no se usa localmente, viene de BD
       this.broadcastCameras();
 
-      // Auto-reconectar streams de grabación tras un breve delay (por si fue una reconexión rápida)
+      if (hadPendingDisconnect) {
+        this.logger.log(`Gateway ${gatewayId} reconectó dentro del período de gracia (${this.GATEWAY_DISCONNECT_GRACE_MS / 1000}s). Manteniendo streams y grabaciones activas sin interrupción.`);
+      }
+
+      // Auto-reconectar streams DVR que no estén vivos tras un breve delay (si ya siguen vivos en rtspStreams, internalStartCameraStream los omite)
       setTimeout(async () => {
+        if (!this.isGatewayConnected(gatewayId)) return;
         try {
           const transList = await this.transmisionesService.getList(0, 'ADMIN');
-          const myCameras = transList.filter(t => t.tipo_origen === 'RTSP' && t.gateway?.identificador === client.data.gatewayId && Number(t.grabacion_activa) === 1);
+          const myCameras = transList.filter(t => t.tipo_origen === 'RTSP' && t.gateway?.identificador === gatewayId && Number(t.grabacion_activa) === 1);
           for (const cam of myCameras) {
-            this.logger.log(`Auto-reanudando stream RTSP para cámara ${cam.id} por reconexión de Gateway`);
-            this.internalStartCameraStream(cam.id.toString()).catch(e => this.logger.error(`Error auto-reanudando cámara ${cam.id}: ${e.message}`));
+            const camIdStr = cam.id.toString();
+            if (this.rtspStreams.has(camIdStr) || this.startingStreams.has(camIdStr)) continue;
+            this.logger.log(`Auto-reanudando stream RTSP para cámara ${camIdStr} por reconexión de Gateway`);
+            this.internalStartCameraStream(camIdStr).catch(e => this.logger.error(`Error auto-reanudando cámara ${camIdStr}: ${e.message}`));
           }
         } catch(e) {
           this.logger.error(`Error en auto-reconexión de gateway: ${e.message}`);
         }
       }, 5000);
       
-      this.logsService.info('Gateway', `Gateway conectado: ${client.data.gatewayId}`, undefined, { socketId: client.id });
+      this.logsService.info('Gateway', `Gateway conectado: ${gatewayId}`, undefined, { socketId: client.id });
     }
   }
 
@@ -185,43 +218,73 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
 
     // Si el cliente desconectado es un gateway
     if (client.data.isGateway) {
-      // 1. Marcar como desconectado en BD
-      this.gatewaysDbService.marcarConectado(client.data.gatewayDbId, 0);
-      
       const gatewayId = client.data.gatewayId;
-      this.logger.warn(`Gateway Desconectado: ${gatewayId}`);
+      const gatewayDbId = client.data.gatewayDbId;
       this.gateways.delete(client.id);
-      
-      this.logsService.warning('Gateway', `Gateway desconectado: ${gatewayId}`, undefined, { socketId: client.id });
-      
-      // 2. Apagar todas las transmisiones activas que dependían de este gateway local
-      for (const [cameraId] of [...this.rtspStreams.entries()]) {
-        const trans = await this.transmisionesService.findByCameraId(cameraId);
-        if (trans && trans.gateway?.identificador === gatewayId) {
-          this.logger.warn(`Gateway ${gatewayId} desconectado. Apagando stream de cámara ${cameraId}`);
-          await this.stopRtspStream(cameraId, false);
-        }
+
+      // Si ya existe otro socket activo para este mismo gateway (reconexión solapada), NO tocar streams ni marcar offline
+      if (this.isGatewayConnected(gatewayId)) {
+        this.logger.log(`Socket antiguo ${client.id} del gateway ${gatewayId} desconectado, pero ya existe una conexión activa. Omitiendo apagado.`);
+        return;
       }
 
-      // 3. Marcar todas las cámaras de este gateway como OFFLINE
-      let changed = false;
-      const allTransmisiones = await this.transmisionesService.getList(0, 'ADMIN');
-      for (const t of allTransmisiones) {
-        if (t.tipo_origen === 'RTSP' && t.gateway?.identificador === gatewayId) {
-          if (this.rtspCamerasStatus.get(t.id.toString()) !== false) {
-            this.rtspCamerasStatus.set(t.id.toString(), false);
-            changed = true;
+      this.logger.warn(`Gateway ${gatewayId} desconectado temporalmente. Esperando ${this.GATEWAY_DISCONNECT_GRACE_MS / 1000}s de gracia antes de apagar streams y DVR...`);
+      this.clearGatewayDisconnectTimer(gatewayId);
+
+      const timer = setTimeout(async () => {
+        this.gatewayDisconnectTimers.delete(gatewayId);
+
+        // Si el gateway ya reconectó durante el período de gracia, abortar apagado
+        if (this.isGatewayConnected(gatewayId)) {
+          this.logger.log(`Gateway ${gatewayId} ya está reconectado al vencer la gracia. Abortando apagado.`);
+          return;
+        }
+
+        // 1. Marcar como desconectado en BD
+        this.gatewaysDbService.marcarConectado(gatewayDbId, 0);
+        this.logger.warn(`Gateway Desconectado definitivamente (sin reconexión tras ${this.GATEWAY_DISCONNECT_GRACE_MS / 1000}s): ${gatewayId}`);
+        this.logsService.warning('Gateway', `Gateway desconectado: ${gatewayId}`, undefined, { socketId: client.id });
+
+        // 2. Apagar EN PARALELO todas las transmisiones activas que dependían de este gateway local
+        const camerasToStop: string[] = [];
+        for (const [cameraId] of [...this.rtspStreams.entries()]) {
+          try {
+            const trans = await this.transmisionesService.findByCameraId(cameraId);
+            if (trans && trans.gateway?.identificador === gatewayId) {
+              camerasToStop.push(cameraId);
+            }
+          } catch {}
+        }
+
+        if (camerasToStop.length > 0 && !this.isGatewayConnected(gatewayId)) {
+          await Promise.all(
+            camerasToStop.map(async (cameraId) => {
+              this.logger.warn(`Gateway ${gatewayId} desconectado. Apagando stream de cámara ${cameraId}`);
+              await this.stopRtspStream(cameraId, false);
+            }),
+          );
+        }
+
+        // Si reconectó justo mientras cerrábamos DVR, NO sobrescribir cámaras a OFFLINE
+        if (this.isGatewayConnected(gatewayId)) {
+          this.logger.log(`Gateway ${gatewayId} reconectó durante el cierre. Omitiendo marcado OFFLINE.`);
+          return;
+        }
+
+        // 3. Marcar todas las cámaras de este gateway como OFFLINE
+        try {
+          const allTransmisiones = await this.transmisionesService.getList(0, 'ADMIN');
+          for (const t of allTransmisiones) {
+            if (t.tipo_origen === 'RTSP' && t.gateway?.identificador === gatewayId) {
+              this.rtspCamerasStatus.set(t.id.toString(), false);
+            }
           }
-        }
-      }
+        } catch {}
 
-      this.gateways.delete(client.id);
-      
-      if (changed) {
         this.broadcastCameras();
-      } else {
-        this.broadcastCameras(); // Broadcast anyway to update gateway state if needed
-      }
+      }, this.GATEWAY_DISCONNECT_GRACE_MS);
+
+      this.gatewayDisconnectTimers.set(gatewayId, timer);
     }
 
     // Si el cliente desconectado era espectador de alguna cámara IP
@@ -444,16 +507,24 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   // --- MÉTODOS DE INTEGRACIÓN RTSP GATEWAY ---
 
   @SubscribeMessage('register-gateway')
-  async handleRegisterGateway(@ConnectedSocket() client: Socket) {
+  async handleRegisterGateway(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() payload?: { activeCameraIds?: string[] },
+  ) {
     // Ya validado en WsAuthMiddleware
     const gatewayId = client.data.gatewayId;
-    this.logger.log(`Gateway registrado exitosamente: ${gatewayId}`);
+    const activeOnGateway = new Set((payload?.activeCameraIds || []).map(String));
+    this.logger.log(`Gateway registrado exitosamente: ${gatewayId} (streams activos en gateway: [${[...activeOnGateway].join(', ')}])`);
 
-    // Si hubo una desconexión temporal del gateway pero el backend seguía vivo,
-    // los espectadores siguen esperando el video. Le decimos al gateway que retome
-    // todas las transmisiones de sus cámaras que figuran como activas en el backend.
+    // Si hubo una desconexión temporal del gateway pero el backend seguía vivo:
+    // - Si el gateway YA sigue transmitiendo esa cámara (reconexión dentro de la gracia), NO reiniciar nada.
+    // - Si el gateway reinició su proceso y ya no tiene el FFmpeg, re-emitir start-rtsp-stream hacia los puertos activos.
     for (const [cameraId, streamInfo] of this.rtspStreams.entries()) {
       if (this.startingStreams.has(cameraId)) continue;
+      if (activeOnGateway.has(String(cameraId))) {
+        this.logger.log(`Cámara ${cameraId} ya sigue transmitiendo activamente en gateway ${gatewayId}. Continuidad preservada sin cortes.`);
+        continue;
+      }
       try {
         const transmision = await this.transmisionesService.findByCameraId(cameraId);
         if (transmision && transmision.gateway && transmision.gateway.identificador === gatewayId) {

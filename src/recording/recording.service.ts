@@ -369,28 +369,38 @@ export class RecordingService implements OnModuleDestroy {
     if (proc) {
       this.intentionalStopProcs.add(proc);
       const isWin = process.platform === 'win32';
-      let sigtermTimer: NodeJS.Timeout | null = null;
+      let sigtermTimer1: NodeJS.Timeout | null = null;
+      let sigtermTimer2: NodeJS.Timeout | null = null;
       let killTimer: NodeJS.Timeout | null = null;
 
       stopPromise = new Promise<void>((resolve) => {
         const done = () => {
-          if (sigtermTimer) clearTimeout(sigtermTimer);
+          if (sigtermTimer1) clearTimeout(sigtermTimer1);
+          if (sigtermTimer2) clearTimeout(sigtermTimer2);
           if (killTimer) clearTimeout(killTimer);
           resolve();
         };
 
-        // En Linux/macOS, enviar SIGTERM tras 1.2s para cierre limpio inmediato (desbloquea udp_read y vacía el MP4)
+        // En Linux/macOS, enviar SIGTERM escalonado (800ms y 1600ms) para interrumpir demuxer SDP multipista
         if (!isWin) {
-          sigtermTimer = setTimeout(() => {
+          sigtermTimer1 = setTimeout(() => {
             try {
               if (proc.ffmpegProc && proc.ffmpegProc.exitCode === null) {
                 proc.ffmpegProc.kill('SIGTERM');
               }
             } catch {}
-          }, 1200);
+          }, 800);
+
+          sigtermTimer2 = setTimeout(() => {
+            try {
+              if (proc.ffmpegProc && proc.ffmpegProc.exitCode === null) {
+                proc.ffmpegProc.kill('SIGTERM');
+              }
+            } catch {}
+          }, 1600);
         }
 
-        // Timeout de seguridad para evitar bloqueos (4s en Windows, 5s en Linux)
+        // Timeout de seguridad (3.5s en Windows, 3s en Linux; fMP4 ya persiste cada keyframe)
         killTimer = setTimeout(() => {
           this.logger.warn(`FFmpeg DVR para ${streamerId} no salió a tiempo tras señal de cierre. Finalizando proceso.`);
           try {
@@ -402,7 +412,7 @@ export class RecordingService implements OnModuleDestroy {
             this.stopResolvers.delete(streamerId);
           }
           done();
-        }, isWin ? 4000 : 5000);
+        }, isWin ? 3500 : 3000);
 
         this.stopResolvers.set(streamerId, done);
       });

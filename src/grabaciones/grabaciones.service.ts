@@ -40,6 +40,16 @@ export class GrabacionesService {
     await this.repo.update({ nombre_archivo }, { subido_drive: 1, url_drive });
   }
 
+  async getPendientesSubidaDrive(limit = 15): Promise<Grabacion[]> {
+    return this.repo.createQueryBuilder('g')
+      .leftJoinAndSelect('g.usuario', 'u')
+      .leftJoinAndSelect('g.transmision', 't')
+      .where('g.subido_drive = 0')
+      .orderBy('g.creado_en', 'ASC')
+      .take(limit)
+      .getMany();
+  }
+
   async getList(userId: number, rol: string): Promise<Grabacion[]> {
     const query = this.repo.createQueryBuilder('g')
       .leftJoinAndSelect('g.usuario', 'u')

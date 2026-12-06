@@ -1,4 +1,4 @@
-import { Injectable, Logger, forwardRef, Inject } from '@nestjs/common';
+import { Injectable, Logger, forwardRef, Inject, OnApplicationBootstrap } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -22,11 +22,14 @@ import { execFile } from 'child_process';
 const ffmpeg = require('fluent-ffmpeg');
 
 @Injectable()
-export class DvrUploaderService {
+export class DvrUploaderService implements OnApplicationBootstrap {
   private readonly logger = new Logger(DvrUploaderService.name);
   private readonly recordingsDir = getRecordingsRoot();
-  private isProcessing = false;
+  private isIndexingLocal = false;
+  private isUploadingDrive = false;
+  private pendingDriveRescan = false;
   private pendingImmediateStreamers: Set<string> = new Set();
+  private missingLocalDriveIds: Set<number> = new Set();
 
   constructor(
     private googleDriveService: GoogleDriveService,
@@ -38,6 +41,15 @@ export class DvrUploaderService {
     @InjectRepository(Usuario)
     private usuariosRepo: Repository<Usuario>,
   ) {}
+
+  onApplicationBootstrap() {
+    // Al iniciar el backend, indexar cualquier grabación pendiente en disco sin esperar al cron de 5 min
+    setTimeout(() => {
+      this.processLocalFiles(true)
+        .then(() => this.triggerDriveUploadQueue())
+        .catch((e) => this.logger.error(`Error en indexación inicial de DVR: ${e.message}`));
+    }, 4000);
+  }
 
   /**
    * Consolida un MP4 fragmentado (frag_keyframe+empty_moov) en un MP4 estándar con
@@ -162,24 +174,27 @@ export class DvrUploaderService {
     }
   }
 
-  // Se ejecuta cada 5 minutos
+  // Se ejecuta cada 5 minutos: Fase 1 (indexación local rápida) + Fase 2 (cola asíncrona de Google Drive)
   @Cron(CronExpression.EVERY_5_MINUTES)
   async handleCron() {
-    await this.processFiles(true);
+    await this.processLocalFiles(true);
+    this.triggerDriveUploadQueue();
   }
 
   /**
-   * Procesa inmediatamente los fragmentos cerrados de un streamer específico (sin enfriamiento),
-   * sin tocar jamás los archivos activos de otras cámaras que siguen grabando.
+   * Procesa inmediatamente (solo indexación local: remux + BD + detecciones IA) los fragmentos cerrados
+   * de un streamer específico, sin bloquearse esperando subidas lentas a Google Drive y sin tocar jamás
+   * los archivos activos de otras cámaras que siguen grabando.
    */
   async processAllImmediate(targetStreamerId?: string) {
     if (targetStreamerId) {
-      this.logger.debug(`Procesamiento inmediato invocado solo para streamer ${targetStreamerId}...`);
-      await this.processFiles(false, targetStreamerId);
+      this.logger.debug(`Indexación local inmediata invocada solo para streamer ${targetStreamerId}...`);
+      await this.processLocalFiles(false, targetStreamerId);
     } else {
-      this.logger.debug('Procesamiento inmediato global invocado (respetando grabaciones activas)...');
-      await this.processFiles(true);
+      this.logger.debug('Indexación local inmediata global invocada (respetando grabaciones activas)...');
+      await this.processLocalFiles(true);
     }
+    this.triggerDriveUploadQueue();
   }
 
   private extractStreamerId(fileName: string): string | null {
@@ -187,19 +202,30 @@ export class DvrUploaderService {
     return parts.length >= 5 && parts[1] ? parts[1] : null;
   }
 
-  private async processFiles(useCoolingTime: boolean, targetStreamerId?: string) {
+  private triggerDriveUploadQueue() {
+    if (!this.googleDriveService.isEnabled()) return;
+    void this.uploadPendingDriveQueue().catch((e) =>
+      this.logger.error(`Error en cola de subida a Google Drive: ${e.message}`),
+    );
+  }
+
+  /**
+   * FASE 1 (Rápida, ~1-2s por segmento): Remux +faststart, registro en BD y vinculación IA.
+   * Nunca espera a Google Drive, garantizando que los clips aparezcan casi al instante en la línea de tiempo.
+   */
+  private async processLocalFiles(useCoolingTime: boolean, targetStreamerId?: string) {
     if (!fs.existsSync(this.recordingsDir)) return;
-    if (this.isProcessing) {
+    if (this.isIndexingLocal) {
       if (targetStreamerId) {
         this.pendingImmediateStreamers.add(targetStreamerId);
       }
-      this.logger.debug('Procesamiento DVR ya en curso; omitiendo ejecución solapada.');
+      this.logger.debug('Indexación local DVR ya en curso; encolando solicitud.');
       return;
     }
 
-    this.isProcessing = true;
+    this.isIndexingLocal = true;
     try {
-      this.logger.debug('Buscando nuevos fragmentos de video e imágenes IA para subir a Google Drive...');
+      this.logger.debug('Buscando nuevos fragmentos locales de video para indexar en BD...');
       const now = Date.now();
       const DEFAULT_COOLING_MS = 2 * 60 * 1000;
 
@@ -244,7 +270,8 @@ export class DvrUploaderService {
         }
 
         // Protección crítica: NUNCA remuxear ni reemplazar el segmento actual de un streamer que está grabando en vivo
-        if (fileStreamerId && this.recordingService.isRecordingActive(fileStreamerId)) {
+        const isStreamerActive = Boolean(fileStreamerId && this.recordingService.isRecordingActive(fileStreamerId));
+        if (isStreamerActive && fileStreamerId) {
           const activeNewest = newestFilePerActiveStreamer.get(fileStreamerId);
           if (activeNewest && activeNewest.filePath === filePath) {
             this.logger.debug(`Omitiendo segmento actualmente en grabación activa: ${file}`);
@@ -261,14 +288,10 @@ export class DvrUploaderService {
         const originalMtimeMs = stat.mtimeMs;
         const ageMs = now - originalMtimeMs;
 
-        // Solo omitir tiempo de enfriamiento si coincide con targetStreamerId Y ese streamer ya no está grabando
-        const canBypassCooling =
-          !useCoolingTime &&
-          Boolean(targetStreamerId) &&
-          fileStreamerId === targetStreamerId &&
-          !this.recordingService.isRecordingActive(targetStreamerId);
-
-        const minAgeMs = canBypassCooling ? 0 : DEFAULT_COOLING_MS;
+        // Para el streamer recién cerrado: 0ms si sigue inactivo, o 5s si ya inició un segmento nuevo
+        // (el segmento nuevo ya fue protegido/omitido arriba, así que este archivo es un segmento anterior cerrado)
+        const isTarget = !useCoolingTime && Boolean(targetStreamerId) && fileStreamerId === targetStreamerId;
+        const minAgeMs = isTarget ? (isStreamerActive ? 5000 : 0) : DEFAULT_COOLING_MS;
 
         // Si el archivo se modificó recientemente, esperar a que FFmpeg termine de cerrarlo
         if (ageMs < minAgeMs) continue;
@@ -403,39 +426,81 @@ export class DvrUploaderService {
             continue;
           }
         }
-
-        // Subir a Google Drive respetando exactamente <usuario>_id_<userId>/<camara>_id_<camaraId>/<YYYY-MM-DD>/
-        if (this.googleDriveService.isEnabled()) {
-          const driveSegments = userId
-            ? [buildUserFolder(username, userId), buildCameraFolder(cameraName, transmisionId), dateFolder]
-            : finalRelDir.split('/').filter(Boolean);
-
-          const fileId = await this.googleDriveService.uploadFileToPath(finalFilePath, file, driveSegments);
-
-          if (fileId && grabacionId) {
-            try {
-              const urlDrive = `https://drive.google.com/file/d/${fileId}/view`;
-              await this.grabacionesService.marcarSubidaDrive(grabacionId, urlDrive);
-              this.logger.log(`Base de datos actualizada con URL de Drive para grabación ID: ${grabacionId}`);
-            } catch (dbErr) {
-              this.logger.error(`Error actualizando base de datos tras subida de ${file}:`, dbErr);
-            }
-          }
-        }
       }
-
-      // Segundo paso: subir a Google Drive las imágenes de detecciones IA pendientes
-      await this.deteccionesService.uploadPendingSnapshots(50);
     } finally {
-      this.isProcessing = false;
+      this.isIndexingLocal = false;
       if (this.pendingImmediateStreamers.size > 0) {
         const nextStreamer = this.pendingImmediateStreamers.values().next().value;
         this.pendingImmediateStreamers.delete(nextStreamer);
         setImmediate(() => {
-          this.processFiles(false, nextStreamer).catch((e) =>
-            this.logger.error(`Error procesando streamer pendiente ${nextStreamer}: ${e.message}`),
-          );
+          this.processLocalFiles(false, nextStreamer)
+            .then(() => this.triggerDriveUploadQueue())
+            .catch((e) => this.logger.error(`Error procesando streamer pendiente ${nextStreamer}: ${e.message}`));
         });
+      }
+    }
+  }
+
+  /**
+   * FASE 2 (Segundo plano independiente): Sube a Google Drive los videos ya registrados en BD con subido_drive=0
+   * y las imágenes IA pendientes, sin bloquear jamás la indexación local ni la aparición en la línea de tiempo.
+   */
+  private async uploadPendingDriveQueue() {
+    if (!this.googleDriveService.isEnabled()) return;
+    if (this.isUploadingDrive) {
+      this.pendingDriveRescan = true;
+      return;
+    }
+
+    this.isUploadingDrive = true;
+    try {
+      const pendientes = await this.grabacionesService.getPendientesSubidaDrive(15);
+
+      for (const grab of pendientes) {
+        if (this.missingLocalDriveIds.has(grab.id)) continue;
+
+        let filePath: string;
+        try {
+          filePath = resolveRecordingPath(grab.ruta_archivo, grab.nombre_archivo);
+        } catch {
+          this.missingLocalDriveIds.add(grab.id);
+          continue;
+        }
+
+        if (!fs.existsSync(filePath)) {
+          this.missingLocalDriveIds.add(grab.id);
+          continue;
+        }
+
+        const dateFolder = formatDateFolder(grab.creado_en ? new Date(grab.creado_en) : new Date());
+        const relSegments = String(grab.ruta_archivo || '').replace(/\\/g, '/').split('/').filter(Boolean);
+        const driveSegments = relSegments.length >= 2
+          ? relSegments
+          : [
+              buildUserFolder(grab.usuario?.username, grab.user_id),
+              buildCameraFolder(grab.transmision?.nombre || grab.camara_nombre, grab.transmision_id),
+              dateFolder,
+            ];
+
+        try {
+          const fileId = await this.googleDriveService.uploadFileToPath(filePath, grab.nombre_archivo, driveSegments);
+          if (fileId) {
+            const urlDrive = `https://drive.google.com/file/d/${fileId}/view`;
+            await this.grabacionesService.marcarSubidaDrive(grab.id, urlDrive);
+            this.logger.log(`Base de datos actualizada con URL de Drive para grabación ID: ${grab.id}`);
+          }
+        } catch (err) {
+          this.logger.error(`Error subiendo grabación ID ${grab.id} (${grab.nombre_archivo}) a Drive:`, err);
+        }
+      }
+
+      // Subir imágenes de detecciones IA pendientes
+      await this.deteccionesService.uploadPendingSnapshots(50);
+    } finally {
+      this.isUploadingDrive = false;
+      if (this.pendingDriveRescan) {
+        this.pendingDriveRescan = false;
+        setImmediate(() => this.triggerDriveUploadQueue());
       }
     }
   }
