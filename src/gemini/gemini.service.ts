@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { GoogleGenAI, Type, FunctionDeclaration } from '@google/genai';
+import { GoogleGenAI, Type, FunctionDeclaration, ThinkingLevel } from '@google/genai';
 import sharp from 'sharp';
 import * as fs from 'fs';
 import { DeteccionIa, GeminiRiesgo } from '../detecciones/entities/deteccion-ia.entity';
@@ -73,6 +73,7 @@ export class GeminiService {
   // Rate limit por usuario para chat (máx 30 consultas/hora)
   private chatTimestampsByUser = new Map<number, number[]>();
   private budgetAlertMonthSent = new Set<string>();
+  private lastAutoErrorLogAt = 0;
 
   public onDetectionEnriched?: (payload: GeminiEnrichedEvent) => void;
 
@@ -90,8 +91,8 @@ export class GeminiService {
     const rawEnabled = (process.env.GEMINI_ENABLED ?? 'true').toLowerCase().trim();
     this.enabled = Boolean(apiKey) && rawEnabled !== 'false' && rawEnabled !== '0';
 
-    this.modelAuto = (process.env.GEMINI_MODEL_AUTO || 'gemini-2.5-flash-lite').trim();
-    this.modelDeep = (process.env.GEMINI_MODEL_DEEP || 'gemini-2.5-flash').trim();
+    this.modelAuto = (process.env.GEMINI_MODEL_AUTO || 'gemini-3.5-flash-lite').trim();
+    this.modelDeep = (process.env.GEMINI_MODEL_DEEP || 'gemini-3.5-flash').trim();
     this.autoImageMaxWidth = Math.max(384, Math.min(1280, Number(process.env.GEMINI_AUTO_IMAGE_MAX_WIDTH || 768)));
     this.monthlyBudgetPen = Math.max(1, Number(process.env.GEMINI_MONTHLY_BUDGET_PEN || 60));
     this.planLimitPen = Math.max(this.monthlyBudgetPen, Number(process.env.GEMINI_PLAN_LIMIT_PEN || 68.77));
@@ -114,18 +115,18 @@ export class GeminiService {
   }
 
   /**
-   * Tarifas oficiales por 1 millón de tokens (Paid Tier).
+   * Tarifas oficiales aproximadas por 1 millón de tokens (familia Gemini 3.5 Paid Tier).
    */
   private getModelRatesPerMillion(model: string): { inputUsd: number; outputUsd: number } {
     const lower = model.toLowerCase();
     if (lower.includes('flash-lite')) {
-      return { inputUsd: 0.1, outputUsd: 0.4 };
+      return { inputUsd: 0.3, outputUsd: 2.5 };
     }
     if (lower.includes('pro')) {
       return { inputUsd: 1.25, outputUsd: 10.0 };
     }
-    // gemini-2.5-flash y similares
-    return { inputUsd: 0.3, outputUsd: 2.5 };
+    // gemini-3.5-flash y similares
+    return { inputUsd: 0.5, outputUsd: 3.0 };
   }
 
   private calculateCost(model: string, tokensIn: number, tokensOut: number): { costoUsd: number; costoPen: number } {
@@ -286,7 +287,7 @@ export class GeminiService {
   }
 
   /**
-   * Encola análisis automático asíncrono con gemini-2.5-flash-lite (imagen 768px = 1 tile).
+   * Encola análisis automático asíncrono con gemini-3.5-flash-lite (imagen 768px = 1 tile).
    * Nunca bloquea Socket.IO ni el flujo de detección YOLO.
    */
   enqueueAutoAnalysis(deteccionId: number, cameraId: string, userId: number) {
@@ -350,8 +351,26 @@ export class GeminiService {
         modelo: this.modelAuto,
       });
     } catch (err) {
-      this.logger.warn(`Gemini auto falló para detección #${job.deteccionId}: ${(err as Error).message}`);
+      const errMsg = (err as Error).message || String(err);
+      this.logger.warn(`Gemini auto falló para detección #${job.deteccionId}: ${errMsg}`);
       await this.deteccionesRepo.update(job.deteccionId, { gemini_estado: 'error' });
+
+      const now = Date.now();
+      if (now - this.lastAutoErrorLogAt >= 60_000) {
+        this.lastAutoErrorLogAt = now;
+        this.logsService
+          .error(
+            'Gemini',
+            `Gemini auto falló para detección #${job.deteccionId} (${this.modelAuto}): ${errMsg.slice(0, 260)}`,
+            job.cameraId,
+            {
+              deteccionId: job.deteccionId,
+              modelo: this.modelAuto,
+              error: errMsg.slice(0, 1000),
+            },
+          )
+          .catch(() => {});
+      }
     }
   }
 
@@ -398,7 +417,7 @@ Evalúa la imagen y responde estrictamente en JSON en español:
       config: {
         temperature: 0.2,
         maxOutputTokens: tipo === 'analisis_profundo' ? 500 : 280,
-        thinkingConfig: { thinkingBudget: 0 },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -477,7 +496,7 @@ Evalúa la imagen y responde estrictamente en JSON en español:
   }
 
   /**
-   * Análisis profundo bajo demanda en HD 1280x720 usando gemini-2.5-flash.
+   * Análisis profundo bajo demanda en HD 1280x720 usando gemini-3.5-flash.
    */
   async analizarDeteccionProfundo(deteccionId: number, userId: number, rol: string) {
     const guard = await this.checkBudgetGuard('analisis_profundo');
@@ -597,7 +616,7 @@ Usa viñetas claras y no inventes eventos que no estén en la lista.`;
       config: {
         temperature: 0.3,
         maxOutputTokens: 700,
-        thinkingConfig: { thinkingBudget: 0 },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
       },
     });
 
@@ -891,7 +910,7 @@ Reglas estrictas:
           systemInstruction,
           temperature: 0.3,
           maxOutputTokens: 800,
-          thinkingConfig: { thinkingBudget: 0 },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           tools: [{ functionDeclarations: tools }],
         },
       });

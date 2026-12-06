@@ -261,8 +261,13 @@ export class RecordingService implements OnModuleDestroy {
     const fileNameFormat = `rec__${streamerId}__${tId}__${uId}__%Y%m%d_%H%M%S.mp4`;
     const outputPath = path.join(dirPath, fileNameFormat);
 
+      const dvrDebug = globalThis.process.env.FFMPEG_DVR_DEBUG === 'true';
+      const stderrTail: string[] = [];
+
       const process = ffmpeg(sdpPath)
         .inputOptions([
+          '-nostats',
+          '-loglevel', 'warning',
           '-protocol_whitelist', 'file,rtp,udp',
           '-rw_timeout', '10000000', // 10 seconds of tolerance for reconnects
           '-analyzeduration', '20000000',
@@ -285,7 +290,19 @@ export class RecordingService implements OnModuleDestroy {
         '-y'
       ])
       .on('start', (cmd) => this.logger.log(`FFmpeg started: ${cmd}`))
-      .on('stderr', (stderrLine) => this.logger.debug(`FFmpeg stderr: ${stderrLine}`))
+      .on('stderr', (stderrLine: string) => {
+        const line = String(stderrLine || '').trim();
+        if (!line || /^frame=/i.test(line) || /\bspeed=\s*/i.test(line) || /^size=\s*/i.test(line)) {
+          return;
+        }
+        stderrTail.push(line.slice(0, 400));
+        if (stderrTail.length > 15) {
+          stderrTail.shift();
+        }
+        if (dvrDebug) {
+          this.logger.debug(`[FFmpeg-DVR-${streamerId}]: ${line}`);
+        }
+      })
       .on('error', async (err) => {
         if (this.intentionalStopProcs.has(process)) {
           this.logger.debug(`Grabación DVR detenida intencionalmente para ${streamerId} (${err.message})`);
@@ -293,7 +310,9 @@ export class RecordingService implements OnModuleDestroy {
           return;
         }
 
-        this.logger.error(`FFmpeg error: ${err.message}`);
+        const lastErrLine = stderrTail.length > 0 ? stderrTail[stderrTail.length - 1] : null;
+        const summary = lastErrLine ? `${err.message} | ${lastErrLine}` : err.message;
+        this.logger.error(`FFmpeg error (${streamerId}): ${summary}`);
         
         // Extract camera ID if streamerId starts with rtsp-
         let camId: string | undefined = undefined;
@@ -301,7 +320,12 @@ export class RecordingService implements OnModuleDestroy {
           camId = streamerId.split('rtsp-')[1];
         }
         
-        await this.logsService.error('DVR', `FFmpeg crasheó para streamer ${streamerId}: ${err.message}`, camId, { streamerId, transmisionId, userId });
+        await this.logsService.error(
+          'DVR',
+          `FFmpeg crasheó para streamer ${streamerId}: ${summary}`,
+          camId,
+          { streamerId, transmisionId, userId, error: err.message, lastStderr: stderrTail },
+        );
         await this.finalizeRecording(streamerId, dirPath, process);
       })
         .on('end', async () => {

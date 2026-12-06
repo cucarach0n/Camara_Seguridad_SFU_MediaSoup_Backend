@@ -1061,16 +1061,77 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   }
 
   @SubscribeMessage('gateway-stream-failed')
-  async handleGatewayStreamFailed(@ConnectedSocket() client: Socket, @MessageBody() data: { cameraId: string }) {
+  async handleGatewayStreamFailed(
+    @ConnectedSocket() client: Socket,
+    @MessageBody()
+    data: {
+      cameraId: string;
+      reason?: string;
+      exitCode?: number | null;
+      signal?: string | null;
+      transport?: string;
+      encoder?: string;
+      sawCseqDesync?: boolean;
+      receivedFrames?: boolean;
+      uptimeMs?: number;
+      spawnError?: string | null;
+      probeError?: string | null;
+      lastStderr?: string[];
+      timestamp?: string;
+    },
+  ) {
     if (!client.data.isGateway) return;
     const camIdStr = String(data.cameraId);
-    this.logger.warn(`Gateway notificó fallo definitivo en cámara ${camIdStr}`);
-    await this.logsService.error('Gateway', `Fallo definitivo reportado por Gateway local en cámara ${camIdStr}`, camIdStr);
+    const maskRtsp = (txt: string) => txt.replace(/(rtsp:\/\/)([^/@\s]+)@/gi, '$1***@');
+
+    let transmision: any = null;
+    try {
+      transmision = await this.transmisionesService.findByCameraId(camIdStr);
+    } catch (e) {
+      this.logger.error(`Error consultando transmisión ${camIdStr} en gateway-stream-failed: ${(e as Error).message}`);
+    }
+
+    const camLabel = transmision?.nombre ? `${transmision.nombre} (${camIdStr})` : `cámara ${camIdStr}`;
+    const safeReason = data.reason ? maskRtsp(String(data.reason)).trim().slice(0, 260) : null;
+
+    const metaParts: string[] = [];
+    if (data.exitCode !== undefined && data.exitCode !== null) metaParts.push(`code=${data.exitCode}`);
+    if (data.signal) metaParts.push(`signal=${data.signal}`);
+    if (data.transport) metaParts.push(String(data.transport).toUpperCase());
+    if (typeof data.uptimeMs === 'number') metaParts.push(`activo ${Math.round(data.uptimeMs / 1000)}s`);
+    const metaSuffix = metaParts.length > 0 ? ` [${metaParts.join(', ')}]` : '';
+
+    const logMessage = safeReason
+      ? `Fallo en ${camLabel}: ${safeReason}${metaSuffix}`
+      : `Fallo definitivo reportado por Gateway local en ${camLabel}${metaSuffix}`;
+
+    const detalles = {
+      gatewayId: client.data.gatewayId || null,
+      reason: safeReason,
+      exitCode: data.exitCode ?? null,
+      signal: data.signal ?? null,
+      transport: data.transport ?? null,
+      encoder: data.encoder ?? null,
+      sawCseqDesync: Boolean(data.sawCseqDesync),
+      receivedFrames: data.receivedFrames ?? null,
+      uptimeMs: typeof data.uptimeMs === 'number' ? data.uptimeMs : null,
+      spawnError: data.spawnError ? maskRtsp(String(data.spawnError)).slice(0, 300) : null,
+      probeError: data.probeError ? maskRtsp(String(data.probeError)).slice(0, 300) : null,
+      lastStderr: Array.isArray(data.lastStderr)
+        ? data.lastStderr.slice(-12).map((line) => maskRtsp(String(line)).slice(0, 350))
+        : [],
+      reportedAt: data.timestamp || new Date().toISOString(),
+    };
+
+    this.logger.warn(`Gateway notificó fallo definitivo en ${camLabel}: ${safeReason || 'sin detalle'}${metaSuffix}`);
+    await this.logsService.error('Gateway', logMessage, camIdStr, detalles);
     await this.stopRtspStream(camIdStr, false);
 
     // Auto-reconectar desde el backend si la grabación está activa (para asegurar DVR 24/7)
     try {
-      const transmision = await this.transmisionesService.findByCameraId(camIdStr);
+      if (!transmision) {
+        transmision = await this.transmisionesService.findByCameraId(camIdStr);
+      }
       if (transmision && Number(transmision.grabacion_activa) === 1) {
         this.clearPendingReconnect(camIdStr);
 
