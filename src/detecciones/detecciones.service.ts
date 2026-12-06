@@ -13,6 +13,7 @@ import {
   buildImagesRelativeDir,
   buildUserFolder,
   extractDriveFileId,
+  formatDateFolder,
   resolveRecordingPath,
 } from '../recording/storage-path.util';
 
@@ -110,7 +111,7 @@ export class DeteccionesService {
         return { relPath: overwriteRelativePath.replace(/\\/g, '/'), sizeBytes: buf.length };
       }
 
-      const relDir = buildImagesRelativeDir(username, userId, cameraName, transmisionId);
+      const relDir = buildImagesRelativeDir(username, userId, cameraName, transmisionId, detectedAt);
       const absDir = resolveRecordingPath(relDir);
       if (!fs.existsSync(absDir)) {
         fs.mkdirSync(absDir, { recursive: true });
@@ -273,12 +274,13 @@ export class DeteccionesService {
         const userFolder = buildUserFolder(det.usuario?.username, det.user_id);
         const camName = det.transmision?.nombre || det.camara_nombre;
         const camFolder = buildCameraFolder(camName, det.transmision_id);
+        const dateFolder = formatDateFolder(det.detectado_en);
         const fileName = path.basename(localPath);
 
         const fileId = await this.googleDriveService.uploadFileToPath(
           localPath,
           fileName,
-          [userFolder, camFolder, 'imagenes'],
+          [userFolder, camFolder, dateFolder, 'imagenes'],
           'image/jpeg',
         );
 

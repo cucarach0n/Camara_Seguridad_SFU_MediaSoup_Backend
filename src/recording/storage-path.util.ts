@@ -46,7 +46,16 @@ export function buildCameraFolder(
 }
 
 /**
- * Ruta relativa (con '/' estilo POSIX para BD) donde se guardan los videos de una cámara:
+ * Formatea una fecha local como carpeta diaria "YYYY-MM-DD", ej. "2026-12-05".
+ */
+export function formatDateFolder(date?: Date | string | number | null): string {
+  const d = date ? new Date(date) : new Date();
+  const valid = isNaN(d.getTime()) ? new Date() : d;
+  return `${valid.getFullYear()}-${String(valid.getMonth() + 1).padStart(2, '0')}-${String(valid.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Ruta relativa (con '/' estilo POSIX para BD) base de una cámara (donde FFmpeg escribe el segmento abierto):
  * "<username>_id_<userId>/<nombre_camara>_id_<camaraId>"
  */
 export function buildCameraRelativeDir(
@@ -59,16 +68,31 @@ export function buildCameraRelativeDir(
 }
 
 /**
- * Ruta relativa (con '/' estilo POSIX para BD) donde se guardan las imágenes IA de una cámara:
- * "<username>_id_<userId>/<nombre_camara>_id_<camaraId>/imagenes"
+ * Ruta relativa (con '/' estilo POSIX para BD) diaria donde se consolidan los videos de una cámara:
+ * "<username>_id_<userId>/<nombre_camara>_id_<camaraId>/<YYYY-MM-DD>"
+ */
+export function buildCameraDateRelativeDir(
+  username: string | null | undefined,
+  userId: number,
+  cameraName: string | null | undefined,
+  transmisionId: number | null | undefined,
+  date?: Date | string | number | null,
+): string {
+  return `${buildCameraRelativeDir(username, userId, cameraName, transmisionId)}/${formatDateFolder(date)}`;
+}
+
+/**
+ * Ruta relativa (con '/' estilo POSIX para BD) donde se guardan las imágenes IA del día de una cámara:
+ * "<username>_id_<userId>/<nombre_camara>_id_<camaraId>/<YYYY-MM-DD>/imagenes"
  */
 export function buildImagesRelativeDir(
   username: string | null | undefined,
   userId: number,
   cameraName: string | null | undefined,
   transmisionId: number | null | undefined,
+  date?: Date | string | number | null,
 ): string {
-  return `${buildCameraRelativeDir(username, userId, cameraName, transmisionId)}/imagenes`;
+  return `${buildCameraDateRelativeDir(username, userId, cameraName, transmisionId, date)}/imagenes`;
 }
 
 /**

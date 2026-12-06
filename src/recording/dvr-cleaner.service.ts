@@ -53,7 +53,23 @@ export class DvrCleanerService {
         const isImgDir = inImagesFolder || entry.name === 'imagenes' || entry.name === 'snapshots';
         await this.cleanDirectoryRecursive(fullPath, now, maxVideoAgeMs, maxImageAgeMs, isImgDir);
 
-        // Solo eliminar carpetas legadas con nombre YYYY-MM-DD si quedaron vacías y tienen > 2 días
+        // Si "imagenes" quedó vacía dentro de una carpeta diaria YYYY-MM-DD antigua (> MAX_IMAGE_DAYS + 1 día),
+        // eliminarla para permitir que la carpeta diaria padre también pueda limpiarse cuando quede vacía.
+        const parentName = path.basename(currentDir);
+        if (entry.name === 'imagenes' && /^\d{4}-\d{2}-\d{2}$/.test(parentName)) {
+          try {
+            const remainingImgs = fs.readdirSync(fullPath);
+            if (remainingImgs.length === 0) {
+              const parentDate = new Date(parentName).getTime();
+              if (!isNaN(parentDate) && now - parentDate > maxImageAgeMs + 24 * 60 * 60 * 1000) {
+                fs.rmdirSync(fullPath);
+                this.logger.log(`Borrando subcarpeta vacía de imágenes antiguas: ${fullPath}`);
+              }
+            }
+          } catch {}
+        }
+
+        // Eliminar carpetas diarias YYYY-MM-DD (nuevas o legadas) si quedaron vacías y tienen > 2 días
         if (/^\d{4}-\d{2}-\d{2}$/.test(entry.name)) {
           try {
             const remaining = fs.readdirSync(fullPath);
@@ -61,7 +77,7 @@ export class DvrCleanerService {
               const dirDate = new Date(entry.name).getTime();
               if (!isNaN(dirDate) && now - dirDate > maxVideoAgeMs * 2) {
                 fs.rmdirSync(fullPath);
-                this.logger.log(`Borrando directorio legado vacío y antiguo: ${fullPath}`);
+                this.logger.log(`Borrando directorio diario vacío y antiguo: ${fullPath}`);
               }
             }
           } catch {}

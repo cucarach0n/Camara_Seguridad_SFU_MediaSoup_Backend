@@ -9,9 +9,12 @@ import { TransmisionesService } from '../transmisiones/transmisiones.service';
 import { RecordingService } from './recording.service';
 import { Usuario } from '../usuarios/entities/usuario.entity';
 import {
+  buildCameraDateRelativeDir,
   buildCameraFolder,
   buildUserFolder,
+  formatDateFolder,
   getRecordingsRoot,
+  resolveRecordingPath,
 } from './storage-path.util';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -38,17 +41,22 @@ export class DvrUploaderService {
 
   /**
    * Consolida un MP4 fragmentado (frag_keyframe+empty_moov) en un MP4 estándar con
-   * átomo moov al inicio (+faststart) sin recodificar (-c copy). Esto evita que el
-   * navegador haga cientos de peticiones HTTP 206 secuenciales en producción / Drive.
+   * átomo moov al inicio (+faststart) sin recodificar (-c copy), escribiendo directamente
+   * en targetFilePath (que puede estar dentro de la subcarpeta diaria YYYY-MM-DD).
    */
-  private remuxToFaststart(filePath: string): Promise<boolean> {
+  private remuxToFaststart(sourcePath: string, targetFilePath: string): Promise<boolean> {
     return new Promise((resolve) => {
-      if (!filePath.endsWith('.mp4')) return resolve(false);
+      if (!sourcePath.endsWith('.mp4')) return resolve(false);
 
-      const tmpPath = filePath.replace(/\.mp4$/i, '.faststart.mp4');
+      const targetDir = path.dirname(targetFilePath);
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+
+      const tmpPath = targetFilePath.replace(/\.mp4$/i, '.faststart.mp4');
       const args = [
         '-y',
-        '-i', filePath,
+        '-i', sourcePath,
         '-c', 'copy',
         '-movflags', '+faststart',
         tmpPath,
@@ -56,7 +64,7 @@ export class DvrUploaderService {
 
       execFile('ffmpeg', args, { timeout: 120000 }, (err) => {
         if (err) {
-          this.logger.warn(`No se pudo remuxear a +faststart (${path.basename(filePath)}): ${err.message}`);
+          this.logger.warn(`No se pudo remuxear a +faststart (${path.basename(sourcePath)}): ${err.message}`);
           try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
           return resolve(false);
         }
@@ -69,21 +77,47 @@ export class DvrUploaderService {
           }
 
           try {
-            fs.renameSync(tmpPath, filePath);
+            fs.renameSync(tmpPath, targetFilePath);
           } catch {
             // En Windows renameSync puede fallar si el destino existe; reemplazar de forma segura
-            fs.unlinkSync(filePath);
-            fs.renameSync(tmpPath, filePath);
+            if (fs.existsSync(targetFilePath)) fs.unlinkSync(targetFilePath);
+            fs.renameSync(tmpPath, targetFilePath);
           }
-          this.logger.log(`Remux +faststart completado para ${path.basename(filePath)} (${Math.round(tmpStat.size / 1024 / 1024)} MB)`);
+
+          // Si se reubicó a la subcarpeta diaria, eliminar el fMP4 original de la carpeta padre
+          if (path.resolve(sourcePath) !== path.resolve(targetFilePath) && fs.existsSync(sourcePath)) {
+            try { fs.unlinkSync(sourcePath); } catch {}
+          }
+
+          this.logger.log(`Remux +faststart completado para ${path.basename(targetFilePath)} (${Math.round(tmpStat.size / 1024 / 1024)} MB)`);
           resolve(true);
         } catch (fsErr) {
-          this.logger.warn(`Error reemplazando archivo remuxeado ${path.basename(filePath)}: ${(fsErr as Error).message}`);
+          this.logger.warn(`Error reemplazando archivo remuxeado ${path.basename(sourcePath)}: ${(fsErr as Error).message}`);
           try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
           resolve(false);
         }
       });
     });
+  }
+
+  private moveFileSafe(sourcePath: string, targetFilePath: string): boolean {
+    if (path.resolve(sourcePath) === path.resolve(targetFilePath)) return true;
+    try {
+      const targetDir = path.dirname(targetFilePath);
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+      try {
+        fs.renameSync(sourcePath, targetFilePath);
+      } catch {
+        fs.copyFileSync(sourcePath, targetFilePath);
+        fs.unlinkSync(sourcePath);
+      }
+      return true;
+    } catch (err) {
+      this.logger.warn(`No se pudo reubicar ${path.basename(sourcePath)} a carpeta diaria: ${(err as Error).message}`);
+      return false;
+    }
   }
 
   private getVideoDuration(filePath: string): Promise<number> {
@@ -248,12 +282,6 @@ export class DvrUploaderService {
           continue;
         }
 
-        // Consolidar fMP4 -> MP4 +faststart antes de medir tamaño, registrar en BD y subir a Drive
-        if (file.endsWith('.mp4')) {
-          await this.remuxToFaststart(filePath);
-          stat = fs.statSync(filePath);
-        }
-
         // El formato es: rec__streamerId__transmisionId__userId__fecha_hora.mp4
         let transmisionId: number | null = null;
         let userId: number | null = null;
@@ -275,10 +303,6 @@ export class DvrUploaderService {
               const sec = parseInt(dateStr.substring(13, 15), 10);
 
               startDate = new Date(year, month, day, hour, min, sec);
-              const duracion_matematica = Math.floor((originalMtimeMs - startDate.getTime()) / 1000);
-              const duracion_real = await this.getVideoDuration(filePath);
-
-              duracion_segundos = duracion_real > 0 ? duracion_real : Math.max(0, duracion_matematica);
             }
           } catch {
             this.logger.warn(`No se pudo extraer la fecha de inicio del archivo: ${file}`);
@@ -305,10 +329,46 @@ export class DvrUploaderService {
           username = user?.username || null;
         }
 
-        // Guardar ruta relativa real en disco (corrige además el bug de cruce de medianoche)
-        const storedRelDir = relDir || (startDate
-          ? `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, '0')}-${String(startDate.getDate()).padStart(2, '0')}`
-          : '');
+        // Carpeta diaria definitiva (Opción 1): <usuario>_id_<userId>/<camara>_id_<camaraId>/<YYYY-MM-DD>
+        const effectiveDate = startDate || new Date(originalMtimeMs);
+        const dateFolder = formatDateFolder(effectiveDate);
+        const storedRelDir = userId
+          ? buildCameraDateRelativeDir(username, userId, cameraName, transmisionId, effectiveDate)
+          : relDir || dateFolder;
+        const targetDirAbs = resolveRecordingPath(storedRelDir);
+        const targetFilePath = path.join(targetDirAbs, file);
+        const targetMarkerPath = `${targetFilePath}.processed`;
+
+        // Evitar duplicados si ya existía procesado en la subcarpeta diaria
+        if (fs.existsSync(targetMarkerPath)) {
+          if (path.resolve(filePath) !== path.resolve(targetFilePath) && fs.existsSync(filePath)) {
+            try { fs.unlinkSync(filePath); } catch {}
+          }
+          continue;
+        }
+
+        // Consolidar fMP4 -> MP4 +faststart directamente en la carpeta diaria YYYY-MM-DD (inmune a medianoche)
+        let finalFilePath = filePath;
+        if (file.endsWith('.mp4')) {
+          const remuxed = await this.remuxToFaststart(filePath, targetFilePath);
+          if (remuxed) {
+            finalFilePath = targetFilePath;
+          } else if (this.moveFileSafe(filePath, targetFilePath)) {
+            finalFilePath = targetFilePath;
+          }
+        } else if (this.moveFileSafe(filePath, targetFilePath)) {
+          finalFilePath = targetFilePath;
+        }
+
+        stat = fs.statSync(finalFilePath);
+        const finalRelDir = path.relative(this.recordingsDir, path.dirname(finalFilePath)).replace(/\\/g, '/');
+        const finalMarkerPath = `${finalFilePath}.processed`;
+
+        if (startDate) {
+          const duracion_matematica = Math.floor((originalMtimeMs - startDate.getTime()) / 1000);
+          const duracion_real = await this.getVideoDuration(finalFilePath);
+          duracion_segundos = duracion_real > 0 ? duracion_real : Math.max(0, duracion_matematica);
+        }
 
         let grabacionId: number | null = null;
         if (userId) {
@@ -318,7 +378,7 @@ export class DvrUploaderService {
               transmision_id: transmisionId,
               camara_nombre: cameraName,
               nombre_archivo: file,
-              ruta_archivo: storedRelDir,
+              ruta_archivo: finalRelDir,
               creado_en: startDate,
             });
             grabacionId = g.id;
@@ -335,22 +395,22 @@ export class DvrUploaderService {
               );
             }
 
-            // Crear el marcador para no volver a procesarlo (independiente de si Drive está activo)
-            fs.writeFileSync(markerPath, '');
-            this.logger.log(`Video registrado en BD y marcado como procesado: ${storedRelDir}/${file}`);
+            // Crear el marcador junto al archivo definitivo en la carpeta diaria
+            fs.writeFileSync(finalMarkerPath, '');
+            this.logger.log(`Video registrado en BD y marcado como procesado: ${finalRelDir}/${file}`);
           } catch (dbErr) {
             this.logger.error(`Error registrando el fragmento ${file} en BD:`, dbErr);
             continue;
           }
         }
 
-        // Subir a Google Drive respetando exactamente la jerarquía <usuario>_id_<userId>/<camara>_id_<camaraId>/
+        // Subir a Google Drive respetando exactamente <usuario>_id_<userId>/<camara>_id_<camaraId>/<YYYY-MM-DD>/
         if (this.googleDriveService.isEnabled()) {
           const driveSegments = userId
-            ? [buildUserFolder(username, userId), buildCameraFolder(cameraName, transmisionId)]
-            : storedRelDir.split('/').filter(Boolean);
+            ? [buildUserFolder(username, userId), buildCameraFolder(cameraName, transmisionId), dateFolder]
+            : finalRelDir.split('/').filter(Boolean);
 
-          const fileId = await this.googleDriveService.uploadFileToPath(filePath, file, driveSegments);
+          const fileId = await this.googleDriveService.uploadFileToPath(finalFilePath, file, driveSegments);
 
           if (fileId && grabacionId) {
             try {

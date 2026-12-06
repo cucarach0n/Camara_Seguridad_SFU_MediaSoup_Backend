@@ -122,6 +122,9 @@ export class GoogleDriveService {
 
         const createdId = createRes.data.id || null;
         if (createdId) {
+          if (this.folderCache.size > 500) {
+            this.folderCache.clear();
+          }
           this.folderCache.set(cacheKey, createdId);
         }
         return createdId;
