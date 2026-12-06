@@ -40,12 +40,22 @@ export class GrabacionesService {
     await this.repo.update({ nombre_archivo }, { subido_drive: 1, url_drive });
   }
 
-  async getPendientesSubidaDrive(limit = 15): Promise<Grabacion[]> {
-    return this.repo.createQueryBuilder('g')
+  async getPendientesSubidaDrive(limit = 15, excludeIds: number[] = [], minDate?: Date): Promise<Grabacion[]> {
+    const query = this.repo.createQueryBuilder('g')
       .leftJoinAndSelect('g.usuario', 'u')
       .leftJoinAndSelect('g.transmision', 't')
-      .where('g.subido_drive = 0')
-      .orderBy('g.creado_en', 'ASC')
+      .where('g.subido_drive = 0');
+
+    if (minDate) {
+      query.andWhere('g.creado_en >= :minDate', { minDate });
+    }
+
+    if (excludeIds.length > 0) {
+      query.andWhere('g.id NOT IN (:...excludeIds)', { excludeIds });
+    }
+
+    return query
+      .orderBy('g.creado_en', 'DESC')
       .take(limit)
       .getMany();
   }

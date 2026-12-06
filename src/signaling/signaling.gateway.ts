@@ -102,6 +102,41 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     }
   }
 
+  private async ensureRtspRecordingRunning(cameraId: string, reason: string) {
+    if ((process.env.RECORDING_MODE || 'A') !== 'B') return;
+    const stream = this.rtspStreams.get(cameraId);
+    if (!stream || stream.videoProducer.closed) return;
+    if (this.pendingDvrTimers.has(cameraId)) return;
+
+    const streamerId = `rtsp-${cameraId}`;
+    if (this.recordingService.isRecordingActive(streamerId)) return;
+
+    const transmision = await this.transmisionesService.findByCameraId(cameraId);
+    if (!transmision || Number(transmision.grabacion_activa) !== 1) return;
+
+    // Revalidar tras el await a BD por si el stream se detuvo o ya arrancó el DVR
+    if (
+      this.rtspStreams.get(cameraId) !== stream ||
+      stream.videoProducer.closed ||
+      this.pendingDvrTimers.has(cameraId) ||
+      this.recordingService.isRecordingActive(streamerId)
+    ) {
+      return;
+    }
+
+    const producers: types.Producer[] = [stream.videoProducer];
+    if (stream.audioProducer && !stream.audioProducer.closed) {
+      producers.push(stream.audioProducer);
+    }
+
+    this.logger.warn(`[DVR Watchdog] Reiniciando grabación DVR para cámara ${cameraId} (${reason})`);
+    this.logsService
+      .warning('DVR', `Reiniciando grabación DVR automáticamente para cámara ${cameraId} (${reason})`, cameraId)
+      .catch(() => {});
+
+    await this.recordingService.startRecording(producers, streamerId, transmision.id, transmision.user_id);
+  }
+
   // Mapa para reconectar webcams persistentes (socket.id -> webcam-transmisionId)
   private socketStreamerMap: Map<string, string> = new Map();
 
@@ -138,6 +173,34 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         }
       }
     };
+
+    // Auto-recuperación inmediata si FFmpeg DVR se detiene inesperadamente mientras el stream RTSP sigue vivo
+    this.recordingService.onRecordingStoppedUnexpectedly = (streamerId: string) => {
+      if (!streamerId.startsWith('rtsp-')) return;
+      const cameraId = streamerId.slice('rtsp-'.length);
+      if (!this.rtspStreams.has(cameraId) || this.pendingDvrTimers.has(cameraId)) return;
+
+      this.logger.warn(`Grabación DVR de cámara ${cameraId} finalizó inesperadamente con stream vivo. Programando reinicio en 3s...`);
+      const timer = setTimeout(() => {
+        this.pendingDvrTimers.delete(cameraId);
+        this.ensureRtspRecordingRunning(cameraId, 'cierre inesperado de FFmpeg DVR').catch((e) =>
+          this.logger.error(`Error reiniciando DVR tras cierre inesperado (${cameraId}): ${e.message}`),
+        );
+      }, 3000);
+      this.pendingDvrTimers.set(cameraId, timer);
+    };
+
+    // Watchdog DVR cada 30s: garantiza que ninguna cámara con stream vivo y grabacion_activa=1 quede sin grabador
+    setInterval(async () => {
+      if ((process.env.RECORDING_MODE || 'A') !== 'B') return;
+      for (const cameraId of [...this.rtspStreams.keys()]) {
+        try {
+          await this.ensureRtspRecordingRunning(cameraId, 'watchdog periódico');
+        } catch (e) {
+          this.logger.error(`Error en watchdog DVR para cámara ${cameraId}: ${e.message}`);
+        }
+      }
+    }, 30000);
     
     // Iniciar sondeo automático a Gateways cada 10 segundos
     setInterval(async () => {
@@ -942,7 +1005,8 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
             transmision.user_id
           );
         } else {
-          // Detener grabación y esperar
+          // Cancelar cualquier inicio/reinicio DVR pendiente y detener grabación
+          this.clearPendingDvr(cameraId);
           await this.recordingService.stopRecording(`rtsp-${cameraId}`);
         }
       }

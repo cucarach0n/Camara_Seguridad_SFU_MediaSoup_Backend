@@ -454,44 +454,80 @@ export class DvrUploaderService implements OnApplicationBootstrap {
 
     this.isUploadingDrive = true;
     try {
-      const pendientes = await this.grabacionesService.getPendientesSubidaDrive(15);
+      const BATCH_SIZE = 15;
+      const MAX_SKIP_BATCHES = 5;
+      // Solo intentar subir grabaciones dentro de una ventana de 72h (DvrCleaner purga videos locales > 24h)
+      const minDate = new Date(Date.now() - 72 * 60 * 60 * 1000);
 
-      for (const grab of pendientes) {
-        if (this.missingLocalDriveIds.has(grab.id)) continue;
+      if (this.missingLocalDriveIds.size > 2000) {
+        this.missingLocalDriveIds.clear();
+      }
 
-        let filePath: string;
-        try {
-          filePath = resolveRecordingPath(grab.ruta_archivo, grab.nombre_archivo);
-        } catch {
-          this.missingLocalDriveIds.add(grab.id);
-          continue;
-        }
+      for (let batch = 0; batch < MAX_SKIP_BATCHES; batch++) {
+        const excludeIds = Array.from(this.missingLocalDriveIds);
+        const pendientes = await this.grabacionesService.getPendientesSubidaDrive(BATCH_SIZE, excludeIds, minDate);
+        if (pendientes.length === 0) break;
 
-        if (!fs.existsSync(filePath)) {
-          this.missingLocalDriveIds.add(grab.id);
-          continue;
-        }
+        let uploadedInBatch = 0;
+        let missingInBatch = 0;
 
-        const dateFolder = formatDateFolder(grab.creado_en ? new Date(grab.creado_en) : new Date());
-        const relSegments = String(grab.ruta_archivo || '').replace(/\\/g, '/').split('/').filter(Boolean);
-        const driveSegments = relSegments.length >= 2
-          ? relSegments
-          : [
-              buildUserFolder(grab.usuario?.username, grab.user_id),
-              buildCameraFolder(grab.transmision?.nombre || grab.camara_nombre, grab.transmision_id),
-              dateFolder,
-            ];
-
-        try {
-          const fileId = await this.googleDriveService.uploadFileToPath(filePath, grab.nombre_archivo, driveSegments);
-          if (fileId) {
-            const urlDrive = `https://drive.google.com/file/d/${fileId}/view`;
-            await this.grabacionesService.marcarSubidaDrive(grab.id, urlDrive);
-            this.logger.log(`Base de datos actualizada con URL de Drive para grabación ID: ${grab.id}`);
+        for (const grab of pendientes) {
+          if (this.missingLocalDriveIds.has(grab.id)) {
+            missingInBatch++;
+            continue;
           }
-        } catch (err) {
-          this.logger.error(`Error subiendo grabación ID ${grab.id} (${grab.nombre_archivo}) a Drive:`, err);
+
+          let filePath: string;
+          try {
+            filePath = resolveRecordingPath(grab.ruta_archivo, grab.nombre_archivo);
+          } catch {
+            this.missingLocalDriveIds.add(grab.id);
+            missingInBatch++;
+            continue;
+          }
+
+          if (!fs.existsSync(filePath)) {
+            this.missingLocalDriveIds.add(grab.id);
+            missingInBatch++;
+            continue;
+          }
+
+          const dateFolder = formatDateFolder(grab.creado_en ? new Date(grab.creado_en) : new Date());
+          const relSegments = String(grab.ruta_archivo || '').replace(/\\/g, '/').split('/').filter(Boolean);
+          const driveSegments = relSegments.length >= 2
+            ? relSegments
+            : [
+                buildUserFolder(grab.usuario?.username, grab.user_id),
+                buildCameraFolder(grab.transmision?.nombre || grab.camara_nombre, grab.transmision_id),
+                dateFolder,
+              ];
+
+          try {
+            const fileId = await this.googleDriveService.uploadFileToPath(filePath, grab.nombre_archivo, driveSegments);
+            if (fileId) {
+              const urlDrive = `https://drive.google.com/file/d/${fileId}/view`;
+              await this.grabacionesService.marcarSubidaDrive(grab.id, urlDrive);
+              this.logger.log(`Base de datos actualizada con URL de Drive para grabación ID: ${grab.id}`);
+              uploadedInBatch++;
+            }
+          } catch (err) {
+            this.logger.error(`Error subiendo grabación ID ${grab.id} (${grab.nombre_archivo}) a Drive:`, err);
+          }
         }
+
+        if (uploadedInBatch > 0) {
+          if (pendientes.length === BATCH_SIZE) {
+            this.pendingDriveRescan = true;
+          }
+          break;
+        }
+
+        // Si el lote completo contenía archivos ya purgados del disco, avanzar al siguiente lote de inmediato
+        if (missingInBatch > 0 && pendientes.length === BATCH_SIZE) {
+          continue;
+        }
+
+        break;
       }
 
       // Subir imágenes de detecciones IA pendientes

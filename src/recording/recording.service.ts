@@ -26,6 +26,7 @@ export class RecordingService implements OnModuleDestroy {
   private rtpProxies: Map<string, Map<string, RtpProxy>> = new Map();
   private startingRecordings: Map<string, Promise<void>> = new Map();
   private intentionalStopProcs = new WeakSet<any>();
+  public onRecordingStoppedUnexpectedly?: (streamerId: string) => void;
 
   constructor(
     private mediasoupService: MediasoupService,
@@ -269,7 +270,7 @@ export class RecordingService implements OnModuleDestroy {
           '-nostats',
           '-loglevel', 'warning',
           '-protocol_whitelist', 'file,rtp,udp',
-          '-rw_timeout', '10000000', // 10 seconds of tolerance for reconnects
+          '-rw_timeout', '45000000', // 45 seconds of tolerance for transient RTSP hiccups/reconnects
           '-analyzeduration', '20000000',
           '-probesize', '20000000'
         ])
@@ -327,10 +328,21 @@ export class RecordingService implements OnModuleDestroy {
           { streamerId, transmisionId, userId, error: err.message, lastStderr: stderrTail },
         );
         await this.finalizeRecording(streamerId, dirPath, process);
+        if (!this.ffmpegProcesses.has(streamerId)) {
+          this.onRecordingStoppedUnexpectedly?.(streamerId);
+        }
       })
         .on('end', async () => {
-          this.logger.log(`Grabación finalizada para streamer ${streamerId}`);
+          const wasIntentional = this.intentionalStopProcs.has(process);
+          if (wasIntentional) {
+            this.logger.log(`Grabación finalizada para streamer ${streamerId}`);
+          } else {
+            this.logger.warn(`Grabación finalizada inesperadamente (EOF/timeout RTP) para streamer ${streamerId}`);
+          }
           await this.finalizeRecording(streamerId, dirPath, process);
+          if (!wasIntentional && !this.ffmpegProcesses.has(streamerId)) {
+            this.onRecordingStoppedUnexpectedly?.(streamerId);
+          }
         });
 
       process.save(outputPath);
@@ -472,7 +484,7 @@ export class RecordingService implements OnModuleDestroy {
       return; // No es un streamer activo, ignorar silenciosamente
     }
     
-    this.logger.log(`Pausando grabación (cerrando consumers) para ${streamerId}. FFmpeg se quedará esperando reconexión por 10s...`);
+    this.logger.log(`Pausando grabación (cerrando consumers) para ${streamerId}. FFmpeg se quedará esperando reconexión por 45s...`);
     
     this.closeMediaResources(streamerId);
     
