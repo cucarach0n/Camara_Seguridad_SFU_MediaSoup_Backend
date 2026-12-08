@@ -530,8 +530,9 @@ export class DvrUploaderService implements OnApplicationBootstrap {
         break;
       }
 
-      // Subir imágenes de detecciones IA pendientes
-      await this.deteccionesService.uploadPendingSnapshots(50);
+      // Subir imágenes de detecciones IA pendientes (lote ampliado para acompañar postprocesamiento rápido en Colab)
+      const snapshotBatch = Math.min(500, Math.max(10, Number(process.env.DRIVE_SNAPSHOT_BATCH_SIZE || 150)));
+      await this.deteccionesService.uploadPendingSnapshots(snapshotBatch);
     } finally {
       this.isUploadingDrive = false;
       if (this.pendingDriveRescan) {
