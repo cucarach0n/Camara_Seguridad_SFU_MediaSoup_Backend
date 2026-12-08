@@ -12,7 +12,7 @@ export class GrabacionesService {
     @InjectRepository(Grabacion)
     private repo: Repository<Grabacion>,
     private googleDriveService: GoogleDriveService
-  ) {}
+  ) { }
 
   async registrarInicio(data: {
     user_id: number;
@@ -96,7 +96,49 @@ export class GrabacionesService {
       });
     }
 
-    return query.getMany();
+    const rows = await query.getMany();
+
+    // Adjuntar estado de postprocesamiento IA en una sola consulta rápida (sin costo N+1)
+    if (rows.length > 0 && rows.length <= 500) {
+      try {
+        const ids = rows.map((r) => Number(r.id)).filter((id) => !isNaN(id));
+        if (ids.length > 0) {
+          const placeholders = ids.map(() => '?').join(',');
+          const jobs: Array<{
+            grabacion_id: number;
+            estado: string;
+            resumen_clip: string | null;
+            modelo_version: string | null;
+            detecciones_creadas: number;
+            detecciones_fusionadas: number;
+          }> = await this.repo.manager.query(
+            `SELECT grabacion_id, estado, resumen_clip, modelo_version, detecciones_creadas, detecciones_fusionadas
+             FROM postproceso_jobs
+             WHERE pipeline = ? AND grabacion_id IN (${placeholders})`,
+            ['qwen25vl_3b', ...ids],
+          );
+
+          const jobByGrabId = new Map<number, any>();
+          for (const j of jobs) {
+            jobByGrabId.set(Number(j.grabacion_id), {
+              estado: j.estado,
+              resumen_clip: j.resumen_clip || null,
+              modelo_version: j.modelo_version || null,
+              detecciones_creadas: Number(j.detecciones_creadas) || 0,
+              detecciones_fusionadas: Number(j.detecciones_fusionadas) || 0,
+            });
+          }
+
+          for (const r of rows) {
+            (r as any).postproceso = jobByGrabId.get(Number(r.id)) || null;
+          }
+        }
+      } catch {
+        // No romper el listado de grabaciones si la consulta opcional de postproceso falla
+      }
+    }
+
+    return rows;
   }
 
   async getCalendarSummary(
@@ -199,7 +241,7 @@ export class GrabacionesService {
     if (rol !== 'ADMIN') {
       query.andWhere('g.user_id = :userId', { userId });
     }
-    
+
     const grabacion = await query.getOne();
     if (!grabacion) throw new NotFoundException('Grabación no encontrada o sin permisos');
     return grabacion;

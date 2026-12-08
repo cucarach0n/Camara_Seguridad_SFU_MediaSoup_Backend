@@ -579,7 +579,17 @@ export class PostprocesoService {
   async getStats(pipeline?: string) {
     const targetPipeline = (pipeline || this.DEFAULT_PIPELINE).trim();
 
-    const [totalGrabaciones, totalEnDrive, estadoRows, sinJobRow] = await Promise.all([
+    const [
+      totalGrabaciones,
+      totalEnDrive,
+      estadoRows,
+      sinJobRow,
+      recentDurations,
+      activeJobs,
+      rawPorDia,
+      rawPorCamara,
+      recentJobs,
+    ] = await Promise.all([
       this.grabacionesRepo.count(),
       this.grabacionesRepo.count({ where: { subido_drive: 1 } }),
       this.jobsRepo
@@ -600,6 +610,68 @@ export class PostprocesoService {
         .where('pj.id IS NULL')
         .andWhere('g.subido_drive = 1')
         .getRawOne<{ pendientesSinJob: string }>(),
+      this.jobsRepo
+        .createQueryBuilder('pj')
+        .select(['pj.id', 'pj.duracion_ms'])
+        .where('pj.pipeline = :pipeline', { pipeline: targetPipeline })
+        .andWhere("pj.estado = 'completado'")
+        .andWhere('pj.duracion_ms IS NOT NULL AND pj.duracion_ms > 0')
+        .orderBy('pj.finalizado_en', 'DESC')
+        .take(20)
+        .getMany(),
+      this.jobsRepo
+        .createQueryBuilder('pj')
+        .leftJoinAndSelect('pj.grabacion', 'g')
+        .leftJoinAndSelect('g.transmision', 't')
+        .where('pj.pipeline = :pipeline', { pipeline: targetPipeline })
+        .andWhere("pj.estado = 'procesando'")
+        .orderBy('pj.iniciado_en', 'DESC')
+        .take(5)
+        .getMany(),
+      this.grabacionesRepo.manager.query(
+        `SELECT
+           DATE_FORMAT(g.creado_en, '%Y-%m-%d') AS fecha,
+           COUNT(*) AS total,
+           SUM(CASE WHEN pj.estado = 'completado' THEN 1 ELSE 0 END) AS completados,
+           SUM(CASE WHEN pj.estado = 'procesando' THEN 1 ELSE 0 END) AS enProceso,
+           SUM(CASE WHEN pj.estado = 'error' THEN 1 ELSE 0 END) AS errores,
+           SUM(CASE WHEN pj.id IS NULL OR pj.estado = 'pendiente' THEN 1 ELSE 0 END) AS pendientes
+         FROM grabaciones g
+         LEFT JOIN postproceso_jobs pj
+           ON pj.grabacion_id = g.id AND pj.pipeline = ?
+         WHERE g.subido_drive = 1
+         GROUP BY DATE_FORMAT(g.creado_en, '%Y-%m-%d')
+         ORDER BY fecha DESC
+         LIMIT 14`,
+        [targetPipeline],
+      ),
+      this.grabacionesRepo.manager.query(
+        `SELECT
+           g.transmision_id AS transmisionId,
+           COALESCE(t.nombre, g.camara_nombre, 'Transmisión Web') AS nombre,
+           COUNT(*) AS total,
+           SUM(CASE WHEN pj.estado = 'completado' THEN 1 ELSE 0 END) AS completados,
+           SUM(CASE WHEN pj.estado = 'procesando' THEN 1 ELSE 0 END) AS enProceso,
+           SUM(CASE WHEN pj.estado = 'error' THEN 1 ELSE 0 END) AS errores,
+           SUM(CASE WHEN pj.id IS NULL OR pj.estado = 'pendiente' THEN 1 ELSE 0 END) AS pendientes
+         FROM grabaciones g
+         LEFT JOIN transmisiones t ON t.id = g.transmision_id
+         LEFT JOIN postproceso_jobs pj
+           ON pj.grabacion_id = g.id AND pj.pipeline = ?
+         WHERE g.subido_drive = 1
+         GROUP BY g.transmision_id, COALESCE(t.nombre, g.camara_nombre, 'Transmisión Web')
+         ORDER BY pendientes DESC, total DESC
+         LIMIT 20`,
+        [targetPipeline],
+      ),
+      this.jobsRepo
+        .createQueryBuilder('pj')
+        .leftJoinAndSelect('pj.grabacion', 'g')
+        .leftJoinAndSelect('g.transmision', 't')
+        .where('pj.pipeline = :pipeline', { pipeline: targetPipeline })
+        .orderBy('pj.actualizado_en', 'DESC')
+        .take(15)
+        .getMany(),
     ]);
 
     const byEstado: Record<string, number> = {
@@ -618,17 +690,112 @@ export class PostprocesoService {
     }
 
     const pendientesSinJob = Number(sinJobRow?.pendientesSinJob || 0);
+    const pendientesPorProcesar = pendientesSinJob + byEstado.pendiente;
+    const completados = byEstado.completado;
+    const enProceso = byEstado.procesando;
+    const errores = byEstado.error;
+    const sinSubirDrive = Math.max(0, totalGrabaciones - totalEnDrive);
+    const totalElegibles = completados + pendientesPorProcesar + enProceso + errores;
+
+    const porcentajeCompletado =
+      totalElegibles > 0 ? Number(((completados / totalElegibles) * 100).toFixed(1)) : 0;
+    const porcentajePendiente =
+      totalElegibles > 0 ? Number(((pendientesPorProcesar / totalElegibles) * 100).toFixed(1)) : 0;
+
+    const avgDuracionMs =
+      recentDurations.length > 0
+        ? Math.round(
+            recentDurations.reduce((acc, r) => acc + Number(r.duracion_ms || 0), 0) /
+              recentDurations.length,
+          )
+        : null;
+
+    const etaSegundos =
+      avgDuracionMs && pendientesPorProcesar > 0
+        ? Math.round((pendientesPorProcesar * avgDuracionMs) / 1000)
+        : 0;
+
+    const activos = activeJobs.map((j) => ({
+      jobId: Number(j.id),
+      grabacionId: Number(j.grabacion_id),
+      camaraNombre: j.grabacion?.transmision?.nombre || j.grabacion?.camara_nombre || 'Transmisión Web',
+      creadoEn: j.grabacion?.creado_en || null,
+      workerId: j.worker_id || 'colab-worker',
+      progresoPct: Number(j.progreso_pct) || 0,
+      framesProcesados: j.frames_procesados ? Number(j.frames_procesados) : 0,
+      iniciadoEn: j.iniciado_en,
+      lockedUntil: j.locked_until,
+    }));
+
+    const porDia = (rawPorDia || [])
+      .filter((r: any) => Boolean(r.fecha))
+      .map((r: any) => {
+        const total = Number(r.total) || 0;
+        const comp = Number(r.completados) || 0;
+        return {
+          fecha: String(r.fecha),
+          total,
+          completados: comp,
+          pendientes: Number(r.pendientes) || 0,
+          enProceso: Number(r.enProceso) || 0,
+          errores: Number(r.errores) || 0,
+          porcentaje: total > 0 ? Number(((comp / total) * 100).toFixed(1)) : 0,
+        };
+      });
+
+    const porCamara = (rawPorCamara || []).map((r: any) => {
+      const total = Number(r.total) || 0;
+      const comp = Number(r.completados) || 0;
+      return {
+        transmisionId: r.transmisionId !== null ? Number(r.transmisionId) : null,
+        nombre: String(r.nombre || 'Transmisión Web'),
+        total,
+        completados: comp,
+        pendientes: Number(r.pendientes) || 0,
+        enProceso: Number(r.enProceso) || 0,
+        errores: Number(r.errores) || 0,
+        porcentaje: total > 0 ? Number(((comp / total) * 100).toFixed(1)) : 0,
+      };
+    });
+
+    const recientes = recentJobs.map((j) => ({
+      jobId: Number(j.id),
+      grabacionId: Number(j.grabacion_id),
+      camaraNombre: j.grabacion?.transmision?.nombre || j.grabacion?.camara_nombre || 'Transmisión Web',
+      creadoEn: j.grabacion?.creado_en || null,
+      estado: j.estado,
+      workerId: j.worker_id || null,
+      modeloVersion: j.modelo_version || null,
+      progresoPct: Number(j.progreso_pct) || 0,
+      duracionMs: j.duracion_ms ? Number(j.duracion_ms) : null,
+      deteccionesCreadas: Number(j.detecciones_creadas) || 0,
+      deteccionesFusionadas: Number(j.detecciones_fusionadas) || 0,
+      resumenClip: j.resumen_clip || null,
+      errorMsg: j.error_msg || null,
+      finalizadoEn: j.finalizado_en,
+      actualizadoEn: j.actualizado_en,
+    }));
 
     return {
       pipeline: targetPipeline,
       totalGrabaciones,
       totalEnDrive,
-      pendientesPorProcesar: pendientesSinJob + byEstado.pendiente,
-      enProceso: byEstado.procesando,
-      completados: byEstado.completado,
-      errores: byEstado.error,
+      sinSubirDrive,
+      totalElegibles,
+      completados,
+      pendientesPorProcesar,
+      enProceso,
+      errores,
+      porcentajeCompletado,
+      porcentajePendiente,
       deteccionesCreadas: totalDetCreadas,
       deteccionesFusionadas: totalDetFusionadas,
+      avgDuracionMs,
+      etaSegundos,
+      activos,
+      porDia,
+      porCamara,
+      recientes,
     };
   }
 
