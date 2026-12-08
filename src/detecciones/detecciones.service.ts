@@ -55,6 +55,7 @@ export interface PostprocesoDetectionInput {
   confianza: number;
   cantidad?: number | null;
   bboxes?: Array<[number, number, number, number]> | null;
+  bboxFormat?: 'xywh' | 'xyxy' | null;
   snapshotBase64?: string | null;
   metadata?: Record<string, any> | null;
   analisisSemantico?: PostprocesoSemanticInput | null;
@@ -906,6 +907,53 @@ export class DeteccionesService {
     }
   }
 
+  /**
+   * Normaliza bboxes entrantes del postproceso al formato estándar [x, y, w, h] (0..1).
+   * - Si bboxFormat === 'xywh': valida y acota a [0, 1].
+   * - Si bboxFormat === 'xyxy' o se omite (worker antiguo previo al fix): convierte [x1, y1, x2, y2] -> [x1, y1, x2-x1, y2-y1].
+   */
+  private normalizePostprocesoBboxes(
+    bboxes: Array<[number, number, number, number]> | null | undefined,
+    bboxFormat?: 'xywh' | 'xyxy' | null,
+  ): Array<[number, number, number, number]> | null {
+    if (!Array.isArray(bboxes) || bboxes.length === 0) return null;
+
+    const normalized: Array<[number, number, number, number]> = [];
+    for (const raw of bboxes) {
+      if (!Array.isArray(raw) || raw.length < 4) continue;
+      const a = Math.max(0, Math.min(1, Number(raw[0]) || 0));
+      const b = Math.max(0, Math.min(1, Number(raw[1]) || 0));
+      const c = Math.max(0, Math.min(1, Number(raw[2]) || 0));
+      const d = Math.max(0, Math.min(1, Number(raw[3]) || 0));
+
+      let x = a;
+      let y = b;
+      let w = c;
+      let h = d;
+
+      const treatAsXyxy =
+        bboxFormat === 'xyxy' ||
+        (!bboxFormat && c > a && d > b);
+
+      if (treatAsXyxy) {
+        w = Math.max(0, c - a);
+        h = Math.max(0, d - b);
+      } else {
+        w = Math.min(w, Math.max(0, 1 - x));
+        h = Math.min(h, Math.max(0, 1 - y));
+      }
+
+      normalized.push([
+        Number(x.toFixed(4)),
+        Number(y.toFixed(4)),
+        Number(w.toFixed(4)),
+        Number(h.toFixed(4)),
+      ]);
+    }
+
+    return normalized.length > 0 ? normalized : null;
+  }
+
   private applySemanticFields(
     entity: DeteccionIa,
     sem: PostprocesoSemanticInput | null | undefined,
@@ -1016,8 +1064,12 @@ export class DeteccionesService {
       const confianza = Math.min(1, Math.max(0, Number((Number(item.confianza) || 0).toFixed(3))));
       const cantidad = Math.max(1, Math.round(Number(item.cantidad) || 1));
       const trackId = item.trackId ? String(item.trackId).trim().slice(0, 64) : null;
-      const bboxJson = Array.isArray(item.bboxes) && item.bboxes.length > 0 ? JSON.stringify(item.bboxes) : null;
-      const metadataJson = item.metadata && typeof item.metadata === 'object' ? JSON.stringify(item.metadata) : null;
+      const normalizedBboxes = this.normalizePostprocesoBboxes(item.bboxes, item.bboxFormat);
+      const bboxJson = normalizedBboxes ? JSON.stringify(normalizedBboxes) : null;
+      const metadataObj = item.metadata && typeof item.metadata === 'object'
+        ? { ...item.metadata, bboxNormalized: true }
+        : { bboxNormalized: true };
+      const metadataJson = JSON.stringify(metadataObj);
       const modeloDetector = options.modeloDetector ? String(options.modeloDetector).trim().slice(0, 80) : null;
       const snapBuf = this.decodeBase64Snapshot(item.snapshotBase64);
 

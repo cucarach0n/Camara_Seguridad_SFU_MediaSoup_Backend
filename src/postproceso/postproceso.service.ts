@@ -231,7 +231,7 @@ export class PostprocesoService {
     const pipeline = String(dto.pipeline || this.DEFAULT_PIPELINE).trim().slice(0, 64) || this.DEFAULT_PIPELINE;
     const workerId = String(dto.workerId || 'colab-worker').trim().slice(0, 100);
     const modeloVersion = dto.modeloVersion ? String(dto.modeloVersion).trim().slice(0, 100) : 'Qwen2.5-VL-3B-Instruct';
-    const limit = Math.min(5, Math.max(1, Number(dto.limit) || 1));
+    const limit = Math.min(15, Math.max(1, Number(dto.limit) || 1));
     const leaseMinutes = Math.min(60, Math.max(5, Number(dto.leaseMinutes) || 20));
     const soloSubidosDrive = dto.soloSubidosDrive !== false;
     const order = dto.order === 'ASC' ? 'ASC' : 'DESC';
@@ -252,7 +252,7 @@ export class PostprocesoService {
       })
       .andWhere('(g.tamanio_bytes IS NULL OR g.tamanio_bytes >= 1024)')
       .orderBy('g.creado_en', order)
-      .take(limit * 3); // margen ante competencia entre workers
+      .take(Math.min(limit * 3, 45)); // margen ante competencia entre workers
 
     if (soloSubidosDrive) {
       qb.andWhere('g.subido_drive = 1');
