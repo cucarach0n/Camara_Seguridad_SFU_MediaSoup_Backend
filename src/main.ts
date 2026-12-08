@@ -3,6 +3,7 @@ import { AppModule } from './app.module';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import * as dotenv from 'dotenv';
 import * as zlib from 'zlib';
+import * as express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { join } from 'path';
 
@@ -15,6 +16,10 @@ if (process.platform !== 'win32') {
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
+
+  // Permitir lotes de postprocesamiento (Colab) con snapshots Base64 de hasta 15 MB
+  app.use(express.json({ limit: '15mb' }));
+  app.use(express.urlencoded({ limit: '15mb', extended: true }));
 
   // Compresión gzip ligera para respuestas JSON (>= 1 KB) sin interferir con streams binarios (video/imagen)
   app.use((req: Request, res: Response, next: NextFunction) => {

@@ -24,6 +24,7 @@ import { Grabacion } from './grabaciones/entities/grabacion.entity';
 import { Log } from './logs/entities/log.entity';
 import { DeteccionIa } from './detecciones/entities/deteccion-ia.entity';
 import { GeminiUsoLog } from './gemini/entities/gemini-uso-log.entity';
+import { PostprocesoJob } from './postproceso/entities/postproceso-job.entity';
 
 // Nueva capa: módulos de autenticación y gobernanza
 import { AuthModule } from './auth/auth.module';
@@ -34,6 +35,7 @@ import { GrabacionesModule } from './grabaciones/grabaciones.module';
 import { LogsModule } from './logs/logs.module';
 import { DeteccionesModule } from './detecciones/detecciones.module';
 import { GeminiModule } from './gemini/gemini.module';
+import { PostprocesoModule } from './postproceso/postproceso.module';
 import { SeedService } from './seed/seed.service';
 
 @Module({
@@ -58,7 +60,7 @@ import { SeedService } from './seed/seed.service';
       username: process.env.DB_USER || 'root',
       password: process.env.DB_PASS || '',
       database: process.env.DB_NAME || 'SCSSOPORGRAM',
-      entities: [Usuario, Gateway, Transmision, Grabacion, Log, DeteccionIa, GeminiUsoLog],
+      entities: [Usuario, Gateway, Transmision, Grabacion, Log, DeteccionIa, GeminiUsoLog, PostprocesoJob],
       synchronize: false,
       timezone: 'local',
       extra: {
@@ -81,6 +83,7 @@ import { SeedService } from './seed/seed.service';
     LogsModule,
     DeteccionesModule,
     GeminiModule,
+    PostprocesoModule,
   ],
   controllers: [AppController, OnvifController],
   providers: [
@@ -93,4 +96,4 @@ import { SeedService } from './seed/seed.service';
     SeedService,      // ← crea el admin inicial al arrancar
   ],
 })
-export class AppModule {}
+export class AppModule { }

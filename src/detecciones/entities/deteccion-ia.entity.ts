@@ -4,6 +4,7 @@ import { Transmision } from '../../transmisiones/entities/transmision.entity';
 import { Grabacion } from '../../grabaciones/entities/grabacion.entity';
 
 export type CategoriaDeteccion = 'persona' | 'animal' | 'vehiculo' | 'otro';
+export type OrigenDeteccion = 'gateway_rt' | 'colab_post' | 'fusionado';
 export type GeminiEstado = 'pendiente' | 'procesado' | 'omitido' | 'error';
 export type GeminiRiesgo = 'bajo' | 'medio' | 'alto' | 'critico';
 
@@ -36,6 +37,18 @@ export class DeteccionIa {
   @JoinColumn({ name: 'grabacion_id' })
   grabacion: Grabacion | null;
 
+  @Column({ type: 'enum', enum: ['gateway_rt', 'colab_post', 'fusionado'], default: 'gateway_rt' })
+  origen: OrigenDeteccion;
+
+  @Column({ type: 'bigint', nullable: true })
+  postproceso_job_id: number | null;
+
+  @Column({ type: 'varchar', length: 80, nullable: true })
+  modelo_detector: string | null;
+
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  track_id: string | null;
+
   @Column({ type: 'varchar', length: 50 })
   clase: string;
 
@@ -50,6 +63,9 @@ export class DeteccionIa {
 
   @Column({ type: 'text', nullable: true })
   bbox_json: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  metadata_json: string | null;
 
   @Column({ type: 'varchar', length: 500, nullable: true })
   snapshot_ruta: string | null;

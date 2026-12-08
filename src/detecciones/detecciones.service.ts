@@ -3,7 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import * as fs from 'fs';
 import * as path from 'path';
-import { DeteccionIa, CategoriaDeteccion } from './entities/deteccion-ia.entity';
+import { DeteccionIa, CategoriaDeteccion, GeminiRiesgo } from './entities/deteccion-ia.entity';
 import { Grabacion } from '../grabaciones/entities/grabacion.entity';
 import { Transmision } from '../transmisiones/entities/transmision.entity';
 import { Usuario } from '../usuarios/entities/usuario.entity';
@@ -35,6 +35,39 @@ export interface IncomingAiDetectionPayload {
 export interface DetectionCameraContext {
   username?: string | null;
   cameraName?: string | null;
+}
+
+export interface PostprocesoSemanticInput {
+  falsaAlarma?: boolean | null;
+  riesgo?: GeminiRiesgo | string | null;
+  resumen?: string | null;
+  detalle?: string | null;
+  etiquetas?: string[] | string | null;
+  modelo?: string | null;
+}
+
+export interface PostprocesoDetectionInput {
+  trackId?: string | null;
+  segundoOffset: number;
+  finOffset?: number | null;
+  clase: string;
+  categoria?: CategoriaDeteccion | string | null;
+  confianza: number;
+  cantidad?: number | null;
+  bboxes?: Array<[number, number, number, number]> | null;
+  snapshotBase64?: string | null;
+  metadata?: Record<string, any> | null;
+  analisisSemantico?: PostprocesoSemanticInput | null;
+}
+
+export interface PostprocesoBatchOptions {
+  jobId: number;
+  grabacionId: number;
+  modeloDetector?: string | null;
+  modeloSemantico?: string | null;
+  estrategiaFusion?: 'merge' | 'replace' | 'append';
+  sobrescribirSemantico?: boolean;
+  reemplazarPrevias?: boolean;
 }
 
 @Injectable()
@@ -375,6 +408,8 @@ export class DeteccionesService {
       transmision_nombre: camNombre,
       camara_eliminada: camEliminada,
       grabacion_id: d.grabacion_id,
+      origen: d.origen || 'gateway_rt',
+      modelo_detector: d.modelo_detector || null,
       clase: d.clase,
       categoria: d.categoria,
       confianza: Number(d.confianza),
@@ -412,6 +447,8 @@ export class DeteccionesService {
       transmision_nombre: camNombre,
       camara_eliminada: camEliminada,
       grabacion_id: d.grabacion_id,
+      origen: d.origen || 'gateway_rt',
+      modelo_detector: d.modelo_detector || null,
       clase: d.clase,
       categoria: d.categoria,
       confianza: Number(d.confianza),
@@ -422,6 +459,7 @@ export class DeteccionesService {
         : Number(d.gemini_falsa_alarma) === 1,
       gemini_riesgo: d.gemini_riesgo,
       gemini_resumen: d.gemini_resumen,
+      gemini_modelo: d.gemini_modelo,
       detectado_en: d.detectado_en,
       segundo_offset: d.segundo_offset,
     };
@@ -456,6 +494,8 @@ export class DeteccionesService {
         'd.transmision_id',
         'd.camara_nombre',
         'd.grabacion_id',
+        'd.origen',
+        'd.modelo_detector',
         'd.clase',
         'd.categoria',
         'd.confianza',
@@ -466,6 +506,7 @@ export class DeteccionesService {
         'd.gemini_falsa_alarma',
         'd.gemini_riesgo',
         'd.gemini_resumen',
+        'd.gemini_modelo',
         'd.detectado_en',
         'd.segundo_offset',
         't.id',
@@ -810,5 +851,300 @@ export class DeteccionesService {
 
     // 3. Borrar registro en BD
     await this.repo.remove(det);
+  }
+
+  private normalizeCategory(rawCategory: string | null | undefined, label: string): CategoriaDeteccion {
+    if (rawCategory && ['persona', 'animal', 'vehiculo', 'otro'].includes(rawCategory)) {
+      return rawCategory as CategoriaDeteccion;
+    }
+    const lower = String(label || '').toLowerCase().trim();
+    if (lower === 'person' || lower === 'persona') return 'persona';
+    if (['dog', 'cat', 'bird', 'horse', 'cow', 'sheep', 'bear', 'perro', 'gato', 'ave'].includes(lower)) {
+      return 'animal';
+    }
+    if (['car', 'motorcycle', 'bus', 'truck', 'bicycle', 'auto', 'moto', 'camion', 'bicicleta'].includes(lower)) {
+      return 'vehiculo';
+    }
+    return 'otro';
+  }
+
+  private normalizeRiesgo(raw: string | null | undefined): GeminiRiesgo | null {
+    if (!raw) return null;
+    const clean = String(raw)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+    if (['bajo', 'medio', 'alto', 'critico'].includes(clean)) {
+      return clean as GeminiRiesgo;
+    }
+    return null;
+  }
+
+  private normalizeEtiquetas(raw: string[] | string | null | undefined): string | null {
+    if (!raw) return null;
+    const list = Array.isArray(raw) ? raw : String(raw).split(',');
+    const cleaned = list
+      .map((s) => String(s || '').trim().toLowerCase())
+      .filter((s) => s.length > 0)
+      .slice(0, 10);
+    if (cleaned.length === 0) return null;
+    return cleaned.join(',').slice(0, 300);
+  }
+
+  private decodeBase64Snapshot(raw: string | null | undefined): Buffer | null {
+    if (!raw) return null;
+    try {
+      const cleaned = String(raw).replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
+      if (!cleaned) return null;
+      const buf = Buffer.from(cleaned, 'base64');
+      // Proteger contra buffers vacíos o mayores a 5 MB
+      if (buf.length < 100 || buf.length > 5 * 1024 * 1024) return null;
+      return buf;
+    } catch {
+      return null;
+    }
+  }
+
+  private applySemanticFields(
+    entity: DeteccionIa,
+    sem: PostprocesoSemanticInput | null | undefined,
+    fallbackModel?: string | null,
+    overwrite = false,
+  ): boolean {
+    if (!sem) return false;
+    const alreadyProcessed = entity.gemini_estado === 'procesado' && Boolean(entity.gemini_resumen?.trim());
+    if (alreadyProcessed && !overwrite) return false;
+
+    const riesgo = this.normalizeRiesgo(sem.riesgo);
+    const resumen = sem.resumen ? String(sem.resumen).trim().slice(0, 500) : null;
+    const detalle = sem.detalle ? String(sem.detalle).trim() : null;
+    const etiquetas = this.normalizeEtiquetas(sem.etiquetas);
+    const modelo = String(sem.modelo || fallbackModel || 'Qwen2.5-VL-3B-Instruct').trim().slice(0, 60);
+
+    if (!resumen && !detalle && !riesgo && sem.falsaAlarma === undefined) {
+      return false;
+    }
+
+    entity.gemini_estado = 'procesado';
+    if (sem.falsaAlarma !== undefined && sem.falsaAlarma !== null) {
+      entity.gemini_falsa_alarma = sem.falsaAlarma ? 1 : 0;
+    }
+    if (riesgo) entity.gemini_riesgo = riesgo;
+    if (resumen) entity.gemini_resumen = resumen;
+    if (detalle) entity.gemini_detalle = detalle;
+    if (etiquetas) entity.gemini_etiquetas = etiquetas;
+    entity.gemini_modelo = modelo;
+    return true;
+  }
+
+  /**
+   * Registra en lote detecciones y resúmenes semánticos generados por Google Colab (Qwen2.5-VL-3B-Instruct).
+   * Soporta estrategia 'merge' (±5s por grabación y clase), 'replace' y 'append', siendo idempotente ante reintentos.
+   */
+  async registrarLoteDesdePostproceso(
+    detecciones: PostprocesoDetectionInput[],
+    options: PostprocesoBatchOptions,
+  ): Promise<{ creadas: number; fusionadas: number; omitidas: number }> {
+    const grab = await this.grabacionesRepo.findOne({
+      where: { id: options.grabacionId },
+      relations: { usuario: true, transmision: true },
+    });
+    if (!grab) {
+      throw new NotFoundException(`Grabación ${options.grabacionId} no encontrada`);
+    }
+
+    const estrategia = options.estrategiaFusion || 'merge';
+    const overwriteSemantic = Boolean(options.sobrescribirSemantico);
+    const baseMs = grab.creado_en ? new Date(grab.creado_en).getTime() : Date.now();
+    const durSec = Math.max(1, Number(grab.duracion_segundos) || 900);
+    const windowStart = new Date(baseMs - 2000);
+    const windowEnd = new Date(baseMs + (durSec + 5) * 1000);
+
+    const username = grab.usuario?.username || null;
+    const cameraName = grab.transmision?.nombre || grab.camara_nombre || null;
+    const transmisionId = grab.transmision_id ?? 0;
+
+    if (estrategia === 'replace' && options.reemplazarPrevias) {
+      await this.repo
+        .createQueryBuilder()
+        .delete()
+        .from(DeteccionIa)
+        .where('grabacion_id = :grabId', { grabId: grab.id })
+        .andWhere("origen = 'gateway_rt'")
+        .execute();
+    }
+
+    if (!Array.isArray(detecciones) || detecciones.length === 0) {
+      return { creadas: 0, fusionadas: 0, omitidas: 0 };
+    }
+
+    // Cargar detecciones existentes de esta grabación (y no vinculadas dentro de la ventana temporal del clip)
+    const existingQb = this.repo
+      .createQueryBuilder('d')
+      .where('d.grabacion_id = :grabId', { grabId: grab.id });
+
+    if (grab.transmision_id) {
+      existingQb.orWhere(
+        '(d.grabacion_id IS NULL AND d.transmision_id = :tId AND d.detectado_en >= :wStart AND d.detectado_en <= :wEnd)',
+        { tId: grab.transmision_id, wStart: windowStart, wEnd: windowEnd },
+      );
+    }
+
+    const existingRows = await existingQb.orderBy('d.detectado_en', 'ASC').getMany();
+    const matchedIds = new Set<number>();
+
+    const getRowOffset = (row: DeteccionIa): number => {
+      if (row.segundo_offset !== null && row.segundo_offset !== undefined) {
+        return Number(row.segundo_offset);
+      }
+      const ts = row.detectado_en ? new Date(row.detectado_en).getTime() : baseMs;
+      return Math.max(0, Math.round((ts - baseMs) / 1000));
+    };
+
+    let creadas = 0;
+    let fusionadas = 0;
+    let omitidas = 0;
+
+    for (const item of detecciones) {
+      const clase = String(item.clase || 'unknown').trim().slice(0, 50) || 'unknown';
+      const categoria = this.normalizeCategory(item.categoria, clase);
+      const offsetSec = Math.max(0, Math.round(Number(item.segundoOffset) || 0));
+      const finSec = item.finOffset != null ? Math.max(offsetSec, Math.round(Number(item.finOffset))) : offsetSec;
+      const detectedAt = new Date(baseMs + offsetSec * 1000);
+      const finAt = new Date(baseMs + finSec * 1000);
+      const confianza = Math.min(1, Math.max(0, Number((Number(item.confianza) || 0).toFixed(3))));
+      const cantidad = Math.max(1, Math.round(Number(item.cantidad) || 1));
+      const trackId = item.trackId ? String(item.trackId).trim().slice(0, 64) : null;
+      const bboxJson = Array.isArray(item.bboxes) && item.bboxes.length > 0 ? JSON.stringify(item.bboxes) : null;
+      const metadataJson = item.metadata && typeof item.metadata === 'object' ? JSON.stringify(item.metadata) : null;
+      const modeloDetector = options.modeloDetector ? String(options.modeloDetector).trim().slice(0, 80) : null;
+      const snapBuf = this.decodeBase64Snapshot(item.snapshotBase64);
+
+      // 1. Idempotencia: si ya fue insertada/fusionada por este mismo jobId, actualizar semántico si faltaba y omitir duplicado
+      const sameJobMatch = existingRows.find((r) => {
+        if (Number(r.postproceso_job_id) !== Number(options.jobId)) return false;
+        if (trackId && r.track_id && r.track_id === trackId) return true;
+        return r.clase === clase && Math.abs(getRowOffset(r) - offsetSec) <= 2;
+      });
+      if (sameJobMatch) {
+        const updatedSem = this.applySemanticFields(
+          sameJobMatch,
+          item.analisisSemantico,
+          options.modeloSemantico,
+          overwriteSemantic,
+        );
+        if (updatedSem) {
+          await this.repo.save(sameJobMatch);
+        }
+        omitidas++;
+        continue;
+      }
+
+      // 2. Estrategia 'merge': buscar coincidencia existente dentro de ±5 segundos (prioridad: misma clase, luego misma categoría)
+      let candidate: DeteccionIa | null = null;
+      if (estrategia === 'merge') {
+        let bestScore = Number.POSITIVE_INFINITY;
+        for (const row of existingRows) {
+          if (matchedIds.has(Number(row.id))) continue;
+          const diff = Math.abs(getRowOffset(row) - offsetSec);
+          if (diff > 5) continue;
+          const exactClass = row.clase.toLowerCase() === clase.toLowerCase();
+          const sameCat = row.categoria === categoria;
+          if (!exactClass && !sameCat) continue;
+          const score = diff + (exactClass ? 0 : 10);
+          if (score < bestScore) {
+            bestScore = score;
+            candidate = row;
+          }
+        }
+      }
+
+      if (candidate) {
+        matchedIds.add(Number(candidate.id));
+        const prevConf = Number(candidate.confianza) || 0;
+        candidate.grabacion_id = grab.id;
+        if (candidate.segundo_offset === null || candidate.segundo_offset === undefined) {
+          candidate.segundo_offset = offsetSec;
+        }
+        if (!candidate.fin_en || new Date(candidate.fin_en).getTime() < finAt.getTime()) {
+          candidate.fin_en = finAt;
+        }
+        candidate.confianza = Math.max(prevConf, confianza);
+        candidate.cantidad = Math.max(Number(candidate.cantidad) || 1, cantidad);
+        if (candidate.origen === 'gateway_rt') {
+          candidate.origen = 'fusionado';
+        }
+        candidate.postproceso_job_id = options.jobId;
+        if (modeloDetector) candidate.modelo_detector = modeloDetector;
+        if (trackId) candidate.track_id = trackId;
+        if (bboxJson && (!candidate.bbox_json || confianza >= prevConf)) {
+          candidate.bbox_json = bboxJson;
+        }
+        if (metadataJson) candidate.metadata_json = metadataJson;
+        if (cameraName && !candidate.camara_nombre) candidate.camara_nombre = cameraName.slice(0, 100);
+
+        this.applySemanticFields(candidate, item.analisisSemantico, options.modeloSemantico, overwriteSemantic);
+
+        if (snapBuf && (!candidate.snapshot_ruta || (Number(candidate.subido_drive) === 0 && confianza > prevConf))) {
+          const savedSnap = this.saveSnapshotBuffer(
+            grab.user_id,
+            transmisionId,
+            username,
+            cameraName || candidate.camara_nombre,
+            clase,
+            detectedAt,
+            snapBuf,
+            candidate.snapshot_ruta,
+          );
+          if (savedSnap) {
+            candidate.snapshot_ruta = savedSnap.relPath;
+            candidate.tamanio_bytes = savedSnap.sizeBytes;
+          }
+        }
+
+        await this.repo.save(candidate);
+        fusionadas++;
+        continue;
+      }
+
+      // 3. No existe coincidencia: insertar nueva detección originada en Colab
+      const savedSnap = snapBuf
+        ? this.saveSnapshotBuffer(grab.user_id, transmisionId, username, cameraName, clase, detectedAt, snapBuf)
+        : null;
+
+      const entity = this.repo.create({
+        user_id: grab.user_id,
+        transmision_id: grab.transmision_id,
+        camara_nombre: cameraName ? cameraName.slice(0, 100) : null,
+        grabacion_id: grab.id,
+        origen: 'colab_post',
+        postproceso_job_id: options.jobId,
+        modelo_detector: modeloDetector,
+        track_id: trackId,
+        clase,
+        categoria,
+        confianza,
+        cantidad,
+        bbox_json: bboxJson,
+        metadata_json: metadataJson,
+        snapshot_ruta: savedSnap?.relPath || null,
+        subido_drive: 0,
+        url_drive: null,
+        drive_file_id: null,
+        tamanio_bytes: savedSnap?.sizeBytes ?? null,
+        detectado_en: detectedAt,
+        fin_en: finAt,
+        segundo_offset: offsetSec,
+      });
+
+      this.applySemanticFields(entity, item.analisisSemantico, options.modeloSemantico, true);
+      const saved = await this.repo.save(entity);
+      existingRows.push(saved);
+      matchedIds.add(Number(saved.id));
+      creadas++;
+    }
+
+    return { creadas, fusionadas, omitidas };
   }
 }
