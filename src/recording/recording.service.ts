@@ -25,8 +25,12 @@ export class RecordingService implements OnModuleDestroy {
   private recordPorts: Map<string, Map<string, number>> = new Map();
   private rtpProxies: Map<string, Map<string, RtpProxy>> = new Map();
   private startingRecordings: Map<string, Promise<void>> = new Map();
+  private recordingStartedAt: Map<string, number> = new Map();
   private intentionalStopProcs = new WeakSet<any>();
-  public onRecordingStoppedUnexpectedly?: (streamerId: string) => void;
+  public onRecordingStoppedUnexpectedly?: (
+    streamerId: string,
+    info?: { errorMessage?: string; ranMs: number },
+  ) => void;
 
   constructor(
     private mediasoupService: MediasoupService,
@@ -71,7 +75,13 @@ export class RecordingService implements OnModuleDestroy {
     this.recordTransports.delete(streamerId);
   }
 
-  async startRecording(producers: types.Producer[], streamerId: string, transmisionId?: number, userId?: number) {
+  async startRecording(
+    producers: types.Producer[],
+    streamerId: string,
+    transmisionId?: number,
+    userId?: number,
+    options?: { videoOnly?: boolean },
+  ) {
     if (producers.length === 0) return;
 
     const existingStart = this.startingRecordings.get(streamerId);
@@ -82,7 +92,7 @@ export class RecordingService implements OnModuleDestroy {
       } catch {}
     }
 
-    const startPromise = this.doStartRecording(producers, streamerId, transmisionId, userId);
+    const startPromise = this.doStartRecording(producers, streamerId, transmisionId, userId, options);
     this.startingRecordings.set(streamerId, startPromise);
     try {
       await startPromise;
@@ -93,14 +103,75 @@ export class RecordingService implements OnModuleDestroy {
     }
   }
 
-  private async doStartRecording(producers: types.Producer[], streamerId: string, transmisionId?: number, userId?: number) {
+  /**
+   * Verifica si un productor de audio está recibiendo paquetes RTP activos en MediaSoup.
+   * Evita que un audio mudo/atascado bloquee el demuxer SDP de FFmpeg y provoque
+   * "Too many packets buffered for output stream 0:0".
+   */
+  private async isAudioProducerActive(audioProducer: types.Producer): Promise<{ active: boolean; bitrate: number; packetDelta: number }> {
+    try {
+      const readTotals = async () => {
+        if (audioProducer.closed) return { bitrate: 0, packets: 0 };
+        const stats = await audioProducer.getStats();
+        let bitrate = 0;
+        let packets = 0;
+        for (const s of stats as any[]) {
+          bitrate += Number(s?.bitrate || 0);
+          packets += Number(s?.packetCount || 0);
+        }
+        return { bitrate, packets };
+      };
+
+      const first = await readTotals();
+      if (first.bitrate > 0) {
+        return { active: true, bitrate: first.bitrate, packetDelta: 0 };
+      }
+
+      // Dar una ventana breve de 500ms para no dar falso positivo si el audio recién empezó
+      await new Promise((r) => setTimeout(r, 500));
+      const second = await readTotals();
+      const packetDelta = Math.max(0, second.packets - first.packets);
+      return {
+        active: second.bitrate > 0 || packetDelta > 0,
+        bitrate: second.bitrate,
+        packetDelta,
+      };
+    } catch {
+      return { active: true, bitrate: 0, packetDelta: 0 };
+    }
+  }
+
+  private async doStartRecording(
+    producers: types.Producer[],
+    streamerId: string,
+    transmisionId?: number,
+    userId?: number,
+    options?: { videoOnly?: boolean },
+  ) {
     if (producers.length === 0) return;
 
     // Filtrar productores que pudieron cerrarse mientras esperábamos
-    const validProducers = producers.filter(p => !p.closed);
+    let validProducers = producers.filter(p => !p.closed);
     if (validProducers.length === 0) {
       this.logger.warn(`No hay productores abiertos para iniciar grabación de ${streamerId}`);
       return;
+    }
+
+    const hasVideo = validProducers.some(p => p.kind === 'video');
+    const audioProducer = validProducers.find(p => p.kind === 'audio');
+    if (hasVideo && audioProducer && !this.ffmpegProcesses.has(streamerId)) {
+      if (options?.videoOnly) {
+        this.logger.warn(`Iniciando grabación en modo solo-video (fallback) para ${streamerId}.`);
+        validProducers = validProducers.filter(p => p.kind !== 'audio');
+      } else {
+        const audioHealth = await this.isAudioProducerActive(audioProducer);
+        if (!audioHealth.active) {
+          this.logger.warn(
+            `Audio producer de ${streamerId} sin tráfico RTP activo (bitrate=${audioHealth.bitrate}, deltaPackets=${audioHealth.packetDelta}). Omitiendo pista de audio para evitar bloqueo de FFmpeg DVR.`,
+          );
+          validProducers = validProducers.filter(p => p.kind !== 'audio');
+        }
+      }
     }
 
     let targetFps = 20;
@@ -270,9 +341,10 @@ export class RecordingService implements OnModuleDestroy {
           '-nostats',
           '-loglevel', 'warning',
           '-protocol_whitelist', 'file,rtp,udp',
+          '-fflags', '+genpts+discardcorrupt',
           '-rw_timeout', '45000000', // 45 seconds of tolerance for transient RTSP hiccups/reconnects
-          '-analyzeduration', '20000000',
-          '-probesize', '20000000'
+          '-analyzeduration', '5000000', // 5s (suficiente para GOP 2-3s, evita acumular cientos de frames en cola)
+          '-probesize', '5000000'
         ])
       .outputOptions([
         '-map', '0:v?',
@@ -282,6 +354,7 @@ export class RecordingService implements OnModuleDestroy {
         '-b:a', '128k',
         '-ar', '48000',
         '-strict', 'experimental',
+        '-max_muxing_queue_size', '4096',
         '-f', 'segment',
         '-segment_time', '900', // 15 minutos en segundos
         '-segment_format', 'mp4',
@@ -321,6 +394,7 @@ export class RecordingService implements OnModuleDestroy {
           camId = streamerId.split('rtsp-')[1];
         }
         
+        const ranMs = Date.now() - (this.recordingStartedAt.get(streamerId) || Date.now());
         await this.logsService.error(
           'DVR',
           `FFmpeg crasheó para streamer ${streamerId}: ${summary}`,
@@ -329,11 +403,12 @@ export class RecordingService implements OnModuleDestroy {
         );
         await this.finalizeRecording(streamerId, dirPath, process);
         if (!this.ffmpegProcesses.has(streamerId)) {
-          this.onRecordingStoppedUnexpectedly?.(streamerId);
+          this.onRecordingStoppedUnexpectedly?.(streamerId, { errorMessage: summary, ranMs });
         }
       })
         .on('end', async () => {
           const wasIntentional = this.intentionalStopProcs.has(process);
+          const ranMs = Date.now() - (this.recordingStartedAt.get(streamerId) || Date.now());
           if (wasIntentional) {
             this.logger.log(`Grabación finalizada para streamer ${streamerId}`);
           } else {
@@ -341,12 +416,13 @@ export class RecordingService implements OnModuleDestroy {
           }
           await this.finalizeRecording(streamerId, dirPath, process);
           if (!wasIntentional && !this.ffmpegProcesses.has(streamerId)) {
-            this.onRecordingStoppedUnexpectedly?.(streamerId);
+            this.onRecordingStoppedUnexpectedly?.(streamerId, { errorMessage: 'EOF/timeout RTP', ranMs });
           }
         });
 
       process.save(outputPath);
       this.ffmpegProcesses.set(streamerId, process);
+      this.recordingStartedAt.set(streamerId, Date.now());
     }
 
     // FIX: FFmpeg takes a few milliseconds to start and bind the UDP ports.
@@ -355,20 +431,20 @@ export class RecordingService implements OnModuleDestroy {
     // We wait 1.5 seconds to ensure FFmpeg is listening, then request a fresh keyframe.
     setTimeout(async () => {
       for (const consumer of consumers) {
-        if (consumer.kind === 'video' && !consumer.closed) {
-          try {
+        if (consumer.closed) continue;
+        try {
+          if (consumer.kind === 'video') {
             await consumer.requestKeyFrame();
             this.logger.log(`Keyframe requested for video consumer ${consumer.id}`);
-            
-            // Check if Mediasoup is actually receiving video from the browser
-            const producer = validProducers.find(p => p.id === consumer.producerId);
-            if (producer && !producer.closed) {
-              const stats = await producer.getStats();
-              this.logger.debug(`Stats de red del cliente (${consumer.id}): ${JSON.stringify(stats)}`);
-            }
-          } catch (e) {
-            this.logger.error(`Failed to request keyframe: ${e}`);
           }
+
+          const producer = validProducers.find(p => p.id === consumer.producerId);
+          if (producer && !producer.closed) {
+            const stats = await producer.getStats();
+            this.logger.debug(`Stats de red del cliente [${consumer.kind}] (${consumer.id}): ${JSON.stringify(stats)}`);
+          }
+        } catch (e) {
+          this.logger.error(`Failed to inspect/request keyframe (${consumer.kind}): ${e}`);
         }
       }
     }, 1500);
@@ -456,6 +532,7 @@ export class RecordingService implements OnModuleDestroy {
         try { proc.kill('SIGINT'); } catch {}
       }
       this.ffmpegProcesses.delete(streamerId);
+      this.recordingStartedAt.delete(streamerId);
       this.recordPorts.delete(streamerId);
       
       const proxiesMap = this.rtpProxies.get(streamerId);
@@ -502,6 +579,7 @@ export class RecordingService implements OnModuleDestroy {
     // Si FFmpeg terminó inesperadamente (crash/timeout sin pasar por stopRecording), limpiar estado para no dejar proceso zombi en el Map
     if (procRef && this.ffmpegProcesses.get(streamerId) === procRef) {
       this.ffmpegProcesses.delete(streamerId);
+      this.recordingStartedAt.delete(streamerId);
       this.recordPorts.delete(streamerId);
       const proxiesMap = this.rtpProxies.get(streamerId);
       if (proxiesMap) {

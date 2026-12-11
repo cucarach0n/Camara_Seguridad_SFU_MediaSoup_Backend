@@ -60,6 +60,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   private startingStreams: Map<string, Promise<any>> = new Map();
   private streamGenerations: Map<string, number> = new Map();
   private reconnectAttempts: Map<string, { count: number; lastFailAt: number }> = new Map();
+  private dvrFailureStreak: Map<string, { count: number; lastFailAt: number; videoOnlyFallback: boolean }> = new Map();
   private readonly VIEWER_GRACE_PERIOD_MS = 8000;
   private readonly GATEWAY_DISCONNECT_GRACE_MS = 15000;
 
@@ -102,11 +103,15 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     }
   }
 
-  private async ensureRtspRecordingRunning(cameraId: string, reason: string) {
+  private async ensureRtspRecordingRunning(
+    cameraId: string,
+    reason: string,
+    options?: { videoOnly?: boolean; skipDbLog?: boolean },
+  ) {
     if ((process.env.RECORDING_MODE || 'A') !== 'B') return;
     const stream = this.rtspStreams.get(cameraId);
     if (!stream || stream.videoProducer.closed) return;
-    if (this.pendingDvrTimers.has(cameraId)) return;
+    if (this.pendingDvrTimers.has(cameraId) || this.pendingReconnectTimers.has(cameraId)) return;
 
     const streamerId = `rtsp-${cameraId}`;
     if (this.recordingService.isRecordingActive(streamerId)) return;
@@ -119,22 +124,73 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       this.rtspStreams.get(cameraId) !== stream ||
       stream.videoProducer.closed ||
       this.pendingDvrTimers.has(cameraId) ||
+      this.pendingReconnectTimers.has(cameraId) ||
       this.recordingService.isRecordingActive(streamerId)
     ) {
       return;
     }
 
+    const streak = this.dvrFailureStreak.get(cameraId);
+    const useVideoOnly = Boolean(options?.videoOnly || streak?.videoOnlyFallback);
+
     const producers: types.Producer[] = [stream.videoProducer];
-    if (stream.audioProducer && !stream.audioProducer.closed) {
+    if (!useVideoOnly && stream.audioProducer && !stream.audioProducer.closed) {
       producers.push(stream.audioProducer);
     }
 
-    this.logger.warn(`[DVR Watchdog] Reiniciando grabación DVR para cámara ${cameraId} (${reason})`);
+    const modeSuffix = useVideoOnly ? ' [fallback solo-video]' : '';
+    this.logger.warn(`[DVR Watchdog] Reiniciando grabación DVR para cámara ${cameraId} (${reason})${modeSuffix}`);
+    if (!options?.skipDbLog) {
+      this.logsService
+        .warning('DVR', `Reiniciando grabación DVR automáticamente para cámara ${cameraId} (${reason})${modeSuffix}`, cameraId)
+        .catch(() => {});
+    }
+
+    await this.recordingService.startRecording(producers, streamerId, transmision.id, transmision.user_id, {
+      videoOnly: useVideoOnly,
+    });
+  }
+
+  private async escalateDvrFailureToFullStreamRestart(cameraId: string) {
+    this.logger.warn(
+      `[DVR Watchdog] Bucle de fallos DVR en cámara ${cameraId}. Escalando a reinicio completo del stream RTSP en el Gateway...`,
+    );
     this.logsService
-      .warning('DVR', `Reiniciando grabación DVR automáticamente para cámara ${cameraId} (${reason})`, cameraId)
+      .warning(
+        'DVR',
+        `Bucle de fallos DVR detectado en cámara ${cameraId}. Reiniciando stream RTSP completo en el Gateway para restaurar video y audio.`,
+        cameraId,
+      )
       .catch(() => {});
 
-    await this.recordingService.startRecording(producers, streamerId, transmision.id, transmision.user_id);
+    await this.stopRtspStream(cameraId, false);
+
+    const transmision = await this.transmisionesService.findByCameraId(cameraId);
+    if (!transmision || Number(transmision.grabacion_activa) !== 1) return;
+
+    this.clearPendingReconnect(cameraId);
+    const timer = setTimeout(async () => {
+      this.pendingReconnectTimers.delete(cameraId);
+      if (this.rtspStreams.has(cameraId) || this.startingStreams.has(cameraId)) return;
+      try {
+        const res = await this.internalStartCameraStream(cameraId);
+        if (res?.error && !this.rtspStreams.has(cameraId)) {
+          this.logger.warn(`Reinicio escalado del stream ${cameraId} falló (${res.error}). Reintentando en 10s...`);
+          const retryTimer = setTimeout(() => {
+            this.pendingReconnectTimers.delete(cameraId);
+            if (!this.rtspStreams.has(cameraId) && !this.startingStreams.has(cameraId)) {
+              this.internalStartCameraStream(cameraId).catch((e) =>
+                this.logger.error(`Error en reintento escalado de stream ${cameraId}: ${e.message}`),
+              );
+            }
+          }, 10000);
+          this.pendingReconnectTimers.set(cameraId, retryTimer);
+        }
+      } catch (e) {
+        this.logger.error(`Error ejecutando reinicio completo del stream ${cameraId}: ${(e as Error).message}`);
+      }
+    }, 2000);
+    this.pendingReconnectTimers.set(cameraId, timer);
   }
 
   // Mapa para reconectar webcams persistentes (socket.id -> webcam-transmisionId)
@@ -174,19 +230,52 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       }
     };
 
-    // Auto-recuperación inmediata si FFmpeg DVR se detiene inesperadamente mientras el stream RTSP sigue vivo
-    this.recordingService.onRecordingStoppedUnexpectedly = (streamerId: string) => {
+    // Auto-recuperación con detección de crash-loop y escalado si FFmpeg DVR falla mientras el stream RTSP sigue vivo
+    this.recordingService.onRecordingStoppedUnexpectedly = (streamerId: string, info) => {
       if (!streamerId.startsWith('rtsp-')) return;
       const cameraId = streamerId.slice('rtsp-'.length);
       if (!this.rtspStreams.has(cameraId) || this.pendingDvrTimers.has(cameraId)) return;
 
-      this.logger.warn(`Grabación DVR de cámara ${cameraId} finalizó inesperadamente con stream vivo. Programando reinicio en 3s...`);
+      const now = Date.now();
+      const ranMs = info?.ranMs ?? 0;
+      const prev = this.dvrFailureStreak.get(cameraId);
+      const isFreshStreak = ranMs >= 90_000 || !prev || now - prev.lastFailAt > 180_000;
+      const count = isFreshStreak ? 1 : prev.count + 1;
+      const isMuxQueueCrash = /Too many packets buffered/i.test(info?.errorMessage || '');
+      const videoOnlyFallback = count >= 3 || (isFreshStreak ? false : prev.videoOnlyFallback);
+
+      this.dvrFailureStreak.set(cameraId, { count, lastFailAt: now, videoOnlyFallback });
+
+      if (count === 2) {
+        this.logger.warn(
+          `Grabación DVR de cámara ${cameraId} falló 2 veces consecutivas (ranMs=${Math.round(ranMs / 1000)}s). Programando reinicio completo del stream RTSP en 3s...`,
+        );
+        const timer = setTimeout(() => {
+          this.pendingDvrTimers.delete(cameraId);
+          this.escalateDvrFailureToFullStreamRestart(cameraId).catch((e) =>
+            this.logger.error(`Error escalando reinicio RTSP para cámara ${cameraId}: ${e.message}`),
+          );
+        }, 3000);
+        this.pendingDvrTimers.set(cameraId, timer);
+        return;
+      }
+
+      const delayMs = count === 1 ? 3000 : Math.min(60_000, 15_000 * Math.pow(2, count - 3));
+      const useVideoOnly = videoOnlyFallback || isMuxQueueCrash;
+      const skipDbLog = count > 4 && count % 5 !== 0;
+
+      this.logger.warn(
+        `Grabación DVR de cámara ${cameraId} finalizó inesperadamente (fallo #${count}, ranMs=${Math.round(ranMs / 1000)}s). Programando reinicio en ${Math.round(delayMs / 1000)}s${useVideoOnly ? ' [solo-video]' : ''}...`,
+      );
       const timer = setTimeout(() => {
         this.pendingDvrTimers.delete(cameraId);
-        this.ensureRtspRecordingRunning(cameraId, 'cierre inesperado de FFmpeg DVR').catch((e) =>
+        this.ensureRtspRecordingRunning(cameraId, `cierre inesperado de FFmpeg DVR #${count}`, {
+          videoOnly: useVideoOnly,
+          skipDbLog,
+        }).catch((e) =>
           this.logger.error(`Error reiniciando DVR tras cierre inesperado (${cameraId}): ${e.message}`),
         );
-      }, 3000);
+      }, delayMs);
       this.pendingDvrTimers.set(cameraId, timer);
     };
 
@@ -1007,6 +1096,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         } else {
           // Cancelar cualquier inicio/reinicio DVR pendiente y detener grabación
           this.clearPendingDvr(cameraId);
+          this.dvrFailureStreak.delete(cameraId);
           await this.recordingService.stopRecording(`rtsp-${cameraId}`);
         }
       }
@@ -1061,6 +1151,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     this.clearPendingDvr(camIdStr);
     if (intentional) {
       this.clearPendingReconnect(camIdStr);
+      this.dvrFailureStreak.delete(camIdStr);
     }
 
     const stream = this.rtspStreams.get(camIdStr);
