@@ -61,6 +61,8 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   private streamGenerations: Map<string, number> = new Map();
   private reconnectAttempts: Map<string, { count: number; lastFailAt: number }> = new Map();
   private dvrFailureStreak: Map<string, { count: number; lastFailAt: number; videoOnlyFallback: boolean }> = new Map();
+  private reconcilerBackoff: Map<string, { attempts: number; nextAttemptAt: number }> = new Map();
+  private isReconcilingDvr = false;
   private readonly VIEWER_GRACE_PERIOD_MS = 8000;
   private readonly GATEWAY_DISCONNECT_GRACE_MS = 15000;
 
@@ -193,6 +195,191 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     this.pendingReconnectTimers.set(cameraId, timer);
   }
 
+  /**
+   * Reconciliador de Estado Deseado (cada 30s y al volver online una cámara):
+   * 1) Garantiza que toda cámara con stream activo y grabacion_activa=1 tenga grabador DVR corriendo.
+   * 2) Detecta cámaras en BD con grabacion_activa=1 cuyo gateway está conectado pero SIN stream activo
+   *    (ej. tras un fallo de cámara, reinicio de Wi-Fi o fallo de reintento único) y las levanta con
+   *    backoff acotado sin rendirse nunca.
+   */
+  private async reconcileDesiredDvrStreams() {
+    if ((process.env.RECORDING_MODE || 'A') !== 'B') return;
+    if (this.isReconcilingDvr) return;
+    this.isReconcilingDvr = true;
+
+    try {
+      // Paso 1: Verificar grabador activo para todos los streams RTSP vivos
+      for (const cameraId of [...this.rtspStreams.keys()]) {
+        try {
+          await this.ensureRtspRecordingRunning(cameraId, 'watchdog periódico');
+        } catch (e) {
+          this.logger.error(`Error en watchdog DVR para cámara ${cameraId}: ${(e as Error).message}`);
+        }
+      }
+
+      // Paso 2: Reconciliar estado deseado (BD grabacion_activa=1 vs rtspStreams actuales)
+      const transList = await this.transmisionesService.getList(0, 'ADMIN');
+      const desiredCameras = transList.filter(
+        (t) => t.tipo_origen === 'RTSP' && Number(t.grabacion_activa) === 1 && t.gateway?.identificador,
+      );
+
+      const now = Date.now();
+      for (const cam of desiredCameras) {
+        const camIdStr = cam.id.toString();
+        const gatewayId = cam.gateway!.identificador;
+
+        if (this.rtspStreams.has(camIdStr)) {
+          this.reconcilerBackoff.delete(camIdStr);
+          continue;
+        }
+        if (this.startingStreams.has(camIdStr) || this.pendingReconnectTimers.has(camIdStr)) {
+          continue;
+        }
+        if (!this.isGatewayConnected(gatewayId)) {
+          continue;
+        }
+
+        const backoff = this.reconcilerBackoff.get(camIdStr);
+        if (backoff && now < backoff.nextAttemptAt) {
+          continue;
+        }
+
+        this.logger.warn(
+          `[DVR Reconciler] Cámara ${camIdStr} (${cam.nombre}) requiere grabación 24/7 y gateway ${gatewayId} está conectado, pero no tiene stream activo. Iniciando recuperación...`,
+        );
+
+        try {
+          const res = await this.internalStartCameraStream(camIdStr);
+          if (res?.error) {
+            const attempts = (backoff?.attempts || 0) + 1;
+            const delayMs = Math.min(60_000, 10_000 * Math.pow(2, Math.min(attempts - 1, 3)));
+            this.reconcilerBackoff.set(camIdStr, { attempts, nextAttemptAt: Date.now() + delayMs });
+            this.logger.warn(
+              `[DVR Reconciler] Recuperación fallida para cámara ${camIdStr} (intento #${attempts}: ${res.error}). Reintento en ${Math.round(delayMs / 1000)}s.`,
+            );
+            if (attempts === 1 || attempts % 10 === 0) {
+              this.logsService
+                .warning(
+                  'DVR',
+                  `Reconciliador DVR no pudo reactivar cámara ${cam.nombre} (${camIdStr}) en intento #${attempts}: ${res.error}`,
+                  camIdStr,
+                )
+                .catch(() => {});
+            }
+          } else {
+            this.reconcilerBackoff.delete(camIdStr);
+            this.logger.log(`[DVR Reconciler] Stream y grabación DVR restaurados para cámara ${camIdStr} (${cam.nombre}).`);
+            this.logsService
+              .info(
+                'DVR',
+                `Reconciliador DVR restauró automáticamente la grabación de cámara ${cam.nombre} (${camIdStr}).`,
+                camIdStr,
+              )
+              .catch(() => {});
+          }
+        } catch (err) {
+          const attempts = (backoff?.attempts || 0) + 1;
+          const delayMs = Math.min(60_000, 10_000 * Math.pow(2, Math.min(attempts - 1, 3)));
+          this.reconcilerBackoff.set(camIdStr, { attempts, nextAttemptAt: Date.now() + delayMs });
+          this.logger.error(`[DVR Reconciler] Error intentando reactivar cámara ${camIdStr}: ${(err as Error).message}`);
+        }
+      }
+    } catch (e) {
+      this.logger.error(`Error en reconciliador DVR: ${(e as Error).message}`);
+    } finally {
+      this.isReconcilingDvr = false;
+    }
+  }
+
+  /**
+   * Inicia el grabador DVR tan pronto como MediaSoup detecta los primeros paquetes RTP de video
+   * (en vez de esperar 5 segundos ciegos), reduciendo el hueco de arranque de ~9s a ~2s.
+   */
+  private scheduleRtpTriggeredDvrStart(
+    cameraId: string,
+    myGen: number,
+    videoProducer: types.Producer,
+    transmision: { id: number; user_id: number },
+  ) {
+    this.clearPendingDvr(cameraId);
+    const startedWaitAt = Date.now();
+    const MAX_WAIT_MS = 5000;
+    const POLL_MS = 300;
+
+    const launchRecording = () => {
+      this.pendingDvrTimers.delete(cameraId);
+      if ((this.streamGenerations.get(cameraId) || 0) !== myGen) return;
+      const stream = this.rtspStreams.get(cameraId);
+      if (stream && stream.videoProducer.id === videoProducer.id && !stream.videoProducer.closed) {
+        const producers: types.Producer[] = [stream.videoProducer];
+        if (stream.audioProducer && !stream.audioProducer.closed) {
+          producers.push(stream.audioProducer);
+        }
+
+        this.recordingService
+          .startRecording(producers, `rtsp-${cameraId}`, transmision.id, transmision.user_id)
+          .catch((e) => this.logger.error(`Error en inicio DVR para ${cameraId}: ${e.message}`));
+      }
+    };
+
+    const poll = async () => {
+      if ((this.streamGenerations.get(cameraId) || 0) !== myGen) {
+        this.pendingDvrTimers.delete(cameraId);
+        return;
+      }
+
+      const stream = this.rtspStreams.get(cameraId);
+      if (!stream || stream.videoProducer.id !== videoProducer.id || videoProducer.closed) {
+        this.pendingDvrTimers.delete(cameraId);
+        return;
+      }
+
+      let hasVideoPackets = false;
+      try {
+        const stats = await videoProducer.getStats();
+        for (const s of stats as any[]) {
+          if (Number(s?.packetCount || 0) > 0 || Number(s?.bitrate || 0) > 0) {
+            hasVideoPackets = true;
+            break;
+          }
+        }
+      } catch {}
+
+      const elapsed = Date.now() - startedWaitAt;
+      if (hasVideoPackets) {
+        this.logger.log(
+          `Primeros paquetes RTP detectados para cámara ${cameraId} en ${elapsed}ms. Iniciando grabación DVR...`,
+        );
+        // Si hay audio, dar 300ms breves para que también lleguen sus primeros paquetes RTP
+        if (stream.audioProducer && !stream.audioProducer.closed) {
+          const audioGraceTimer = setTimeout(launchRecording, 300);
+          this.pendingDvrTimers.set(cameraId, audioGraceTimer);
+        } else {
+          launchRecording();
+        }
+        return;
+      }
+
+      if (elapsed >= MAX_WAIT_MS) {
+        this.logger.log(
+          `Ventana de espera RTP (${MAX_WAIT_MS}ms) completada para cámara ${cameraId}. Iniciando grabación DVR...`,
+        );
+        launchRecording();
+        return;
+      }
+
+      const nextTimer = setTimeout(() => {
+        void poll();
+      }, POLL_MS);
+      this.pendingDvrTimers.set(cameraId, nextTimer);
+    };
+
+    const initialTimer = setTimeout(() => {
+      void poll();
+    }, POLL_MS);
+    this.pendingDvrTimers.set(cameraId, initialTimer);
+  }
+
   // Mapa para reconectar webcams persistentes (socket.id -> webcam-transmisionId)
   private socketStreamerMap: Map<string, string> = new Map();
 
@@ -279,16 +466,10 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       this.pendingDvrTimers.set(cameraId, timer);
     };
 
-    // Watchdog DVR cada 30s: garantiza que ninguna cámara con stream vivo y grabacion_activa=1 quede sin grabador
-    setInterval(async () => {
-      if ((process.env.RECORDING_MODE || 'A') !== 'B') return;
-      for (const cameraId of [...this.rtspStreams.keys()]) {
-        try {
-          await this.ensureRtspRecordingRunning(cameraId, 'watchdog periódico');
-        } catch (e) {
-          this.logger.error(`Error en watchdog DVR para cámara ${cameraId}: ${e.message}`);
-        }
-      }
+    // Watchdog + Reconciliador de Estado Deseado cada 30s:
+    // garantiza que toda cámara con grabacion_activa=1 tenga stream vivo y grabador activo
+    setInterval(() => {
+      void this.reconcileDesiredDvrStreams();
     }, 30000);
     
     // Iniciar sondeo automático a Gateways cada 10 segundos
@@ -961,29 +1142,10 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         audioProducer
       });
 
-      // Iniciar grabación del servidor (Modo B)
+      // Iniciar grabación del servidor (Modo B) tan pronto lleguen los primeros paquetes RTP
       const recordingMode = process.env.RECORDING_MODE || 'A';
       if (recordingMode === 'B') {
-        // Retrasar el arranque del grabador 5 segundos para asegurar que el Gateway
-        // ya conectó a la cámara y está enviando un flujo estable de fotogramas.
-        this.clearPendingDvr(cameraId);
-        const dvrTimer = setTimeout(() => {
-          this.pendingDvrTimers.delete(cameraId);
-          if ((this.streamGenerations.get(cameraId) || 0) !== myGen) return;
-          const stream = this.rtspStreams.get(cameraId);
-          if (stream && stream.videoProducer.id === videoProducer.id) {
-            const producers: any[] = [stream.videoProducer];
-            if (stream.audioProducer) producers.push(stream.audioProducer);
-
-            this.recordingService.startRecording(
-              producers, 
-              `rtsp-${cameraId}`, 
-              transmision.id, 
-              transmision.user_id
-            ).catch(e => this.logger.error(`Error en inicio retrasado de DVR para ${cameraId}: ${e.message}`));
-          }
-        }, 5000);
-        this.pendingDvrTimers.set(cameraId, dvrTimer);
+        this.scheduleRtpTriggeredDvrStart(cameraId, myGen, videoProducer, transmision);
       }
 
       // Notificar estado a todos
@@ -1152,6 +1314,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     if (intentional) {
       this.clearPendingReconnect(camIdStr);
       this.dvrFailureStreak.delete(camIdStr);
+      this.reconcilerBackoff.delete(camIdStr);
     }
 
     const stream = this.rtspStreams.get(camIdStr);
@@ -1271,6 +1434,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   ) {
     if (!client.data.isGateway) return;
     let changed = false;
+    let anyCameBackOnline = false;
     this.logger.debug(`Recibido status de ${statuses.length} cámaras del gateway ${client.data.gatewayId}`);
     for (const stat of statuses) {
       const prev = this.rtspCamerasStatus.get(stat.id);
@@ -1278,11 +1442,18 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       if (prev !== stat.isOnline) {
         this.rtspCamerasStatus.set(stat.id, stat.isOnline);
         changed = true;
+        if (stat.isOnline) {
+          this.reconcilerBackoff.delete(stat.id);
+          anyCameBackOnline = true;
+        }
       }
     }
     if (changed) {
       this.logger.debug('Estado de cámaras cambió, haciendo broadcast...');
       this.broadcastCameras();
+    }
+    if (anyCameBackOnline && (process.env.RECORDING_MODE || 'A') === 'B') {
+      void this.reconcileDesiredDvrStreams();
     }
   }
 

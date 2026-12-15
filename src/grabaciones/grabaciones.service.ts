@@ -40,6 +40,51 @@ export class GrabacionesService {
     await this.repo.update({ nombre_archivo }, { subido_drive: 1, url_drive });
   }
 
+  /**
+   * Verifica si un video local ya cuenta con respaldo confirmado en Google Drive (subido_drive = 1)
+   * antes de permitir que DvrCleanerService lo elimine del disco local.
+   */
+  async isVideoSafeToPurge(nombre_archivo: string): Promise<{ safe: boolean; reason: string }> {
+    const grab = await this.repo.findOne({
+      where: { nombre_archivo },
+      order: { id: 'DESC' },
+      select: { id: true, subido_drive: true, url_drive: true },
+    });
+
+    if (!grab) {
+      return { safe: false, reason: 'not_indexed_yet' };
+    }
+    if (Number(grab.subido_drive) === 1) {
+      return { safe: true, reason: 'backed_up_drive' };
+    }
+    return { safe: false, reason: 'pending_drive_upload' };
+  }
+
+  /**
+   * Devuelve el conjunto de nombres de archivo que ya están respaldados en Google Drive (subido_drive = 1),
+   * útil para priorizar purgas de emergencia sin consultas N+1.
+   */
+  async getUploadedVideoNames(fileNames: string[]): Promise<Set<string>> {
+    const uploaded = new Set<string>();
+    if (fileNames.length === 0) return uploaded;
+
+    const CHUNK = 200;
+    for (let i = 0; i < fileNames.length; i += CHUNK) {
+      const slice = fileNames.slice(i, i + CHUNK);
+      const rows = await this.repo
+        .createQueryBuilder('g')
+        .select('g.nombre_archivo', 'nombre_archivo')
+        .where('g.subido_drive = 1')
+        .andWhere('g.nombre_archivo IN (:...names)', { names: slice })
+        .getRawMany<{ nombre_archivo: string }>();
+
+      for (const r of rows) {
+        if (r.nombre_archivo) uploaded.add(r.nombre_archivo);
+      }
+    }
+    return uploaded;
+  }
+
   async getPendientesSubidaDrive(limit = 15, excludeIds: number[] = [], minDate?: Date): Promise<Grabacion[]> {
     const query = this.repo.createQueryBuilder('g')
       .leftJoinAndSelect('g.usuario', 'u')

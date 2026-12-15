@@ -232,21 +232,32 @@ export class DvrUploaderService implements OnApplicationBootstrap {
       const videoEntries: Array<{ filePath: string; fileName: string; relDir: string }> = [];
       this.collectVideoFiles(this.recordingsDir, videoEntries);
 
-      // Identificar el archivo más reciente de cada streamer actualmente grabando para NO tocarlo nunca
+      // Identificar los archivos actualmente abiertos por cada streamer (1 normal, 2 durante relevo Make-Before-Break)
       const activeStreamers = this.recordingService.getActiveStreamerIds();
-      const newestFilePerActiveStreamer = new Map<string, { filePath: string; mtimeMs: number; fileName: string }>();
+      const protectedFilePaths = this.recordingService.getProtectedFilePaths();
+      const filesByActiveStreamer = new Map<string, Array<{ filePath: string; mtimeMs: number; fileName: string }>>();
 
       for (const entry of videoEntries) {
         const sid = this.extractStreamerId(entry.fileName);
         if (!sid || !activeStreamers.has(sid)) continue;
         try {
           const st = fs.statSync(entry.filePath);
-          const prev = newestFilePerActiveStreamer.get(sid);
-          if (!prev || st.mtimeMs > prev.mtimeMs || (st.mtimeMs === prev.mtimeMs && entry.fileName > prev.fileName)) {
-            newestFilePerActiveStreamer.set(sid, { filePath: entry.filePath, mtimeMs: st.mtimeMs, fileName: entry.fileName });
+          let list = filesByActiveStreamer.get(sid);
+          if (!list) {
+            list = [];
+            filesByActiveStreamer.set(sid, list);
           }
+          list.push({ filePath: entry.filePath, mtimeMs: st.mtimeMs, fileName: entry.fileName });
         } catch {
           // archivo puede haber sido eliminado
+        }
+      }
+
+      for (const [sid, list] of filesByActiveStreamer.entries()) {
+        list.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : b.fileName.localeCompare(a.fileName)));
+        const keepCount = Math.max(1, this.recordingService.getActiveSessionCount(sid));
+        for (let i = 0; i < Math.min(keepCount, list.length); i++) {
+          protectedFilePaths.add(path.resolve(list[i].filePath));
         }
       }
 
@@ -264,19 +275,16 @@ export class DvrUploaderService implements OnApplicationBootstrap {
 
         const fileStreamerId = this.extractStreamerId(file);
 
-        // Si fue invocado para un streamer específico que acaba de detenerse, NO tocar archivos de otras cámaras
+        // Si fue invocado para un streamer específico que acaba de detenerse/rotar, NO tocar archivos de otras cámaras
         if (targetStreamerId && fileStreamerId !== targetStreamerId) {
           continue;
         }
 
-        // Protección crítica: NUNCA remuxear ni reemplazar el segmento actual de un streamer que está grabando en vivo
+        // Protección crítica: NUNCA remuxear ni reemplazar segmentos abiertos por FFmpeg (incluyendo solapamiento Make-Before-Break)
         const isStreamerActive = Boolean(fileStreamerId && this.recordingService.isRecordingActive(fileStreamerId));
-        if (isStreamerActive && fileStreamerId) {
-          const activeNewest = newestFilePerActiveStreamer.get(fileStreamerId);
-          if (activeNewest && activeNewest.filePath === filePath) {
-            this.logger.debug(`Omitiendo segmento actualmente en grabación activa: ${file}`);
-            continue;
-          }
+        if (protectedFilePaths.has(path.resolve(filePath))) {
+          this.logger.debug(`Omitiendo segmento actualmente en grabación activa/relevo: ${file}`);
+          continue;
         }
 
         let stat: fs.Stats;
@@ -288,10 +296,10 @@ export class DvrUploaderService implements OnApplicationBootstrap {
         const originalMtimeMs = stat.mtimeMs;
         const ageMs = now - originalMtimeMs;
 
-        // Para el streamer recién cerrado: 0ms si sigue inactivo, o 5s si ya inició un segmento nuevo
-        // (el segmento nuevo ya fue protegido/omitido arriba, así que este archivo es un segmento anterior cerrado)
+        // Para el streamer recién cerrado o recién rotado (archivo cerrado no protegido):
+        // 0ms si está inactivo, 1.5s si sigue activo con un nuevo proceso FFmpeg (ej. tras relevo Make-Before-Break)
         const isTarget = !useCoolingTime && Boolean(targetStreamerId) && fileStreamerId === targetStreamerId;
-        const minAgeMs = isTarget ? (isStreamerActive ? 5000 : 0) : DEFAULT_COOLING_MS;
+        const minAgeMs = isTarget ? (isStreamerActive ? 1500 : 0) : DEFAULT_COOLING_MS;
 
         // Si el archivo se modificó recientemente, esperar a que FFmpeg termine de cerrarlo
         if (ageMs < minAgeMs) continue;
