@@ -40,6 +40,63 @@ export class GrabacionesService {
     await this.repo.update({ nombre_archivo }, { subido_drive: 1, url_drive });
   }
 
+  async findByFileName(nombre_archivo: string): Promise<Grabacion | null> {
+    return this.repo.findOne({ where: { nombre_archivo }, order: { id: 'DESC' } });
+  }
+
+  /**
+   * Devuelve estadísticas de cola pendiente de Google Drive (últimas 72h) para monitoreo y alertas tempranas.
+   */
+  async getDriveQueueHealth(): Promise<{ pendingCount: number; oldestPendingMinutes: number }> {
+    const minDate = new Date(Date.now() - 72 * 60 * 60 * 1000);
+    const row = await this.repo
+      .createQueryBuilder('g')
+      .select('COUNT(*)', 'cnt')
+      .addSelect('MIN(g.creado_en)', 'oldest')
+      .where('g.subido_drive = 0')
+      .andWhere('g.creado_en >= :minDate', { minDate })
+      .getRawOne<{ cnt: string; oldest: string | null }>();
+
+    const pendingCount = Number(row?.cnt || 0);
+    let oldestPendingMinutes = 0;
+    if (pendingCount > 0 && row?.oldest) {
+      const oldestMs = new Date(row.oldest).getTime();
+      if (!isNaN(oldestMs)) {
+        oldestPendingMinutes = Math.max(0, Math.floor((Date.now() - oldestMs) / 60000));
+      }
+    }
+    return { pendingCount, oldestPendingMinutes };
+  }
+
+  /**
+   * Obtiene todas las grabaciones de una fecha específica (YYYY-MM-DD) para auditoría de continuidad/SLA.
+   */
+  async getRecordingsForAuditDay(fecha: string, transmisionId?: number): Promise<Grabacion[]> {
+    const qb = this.repo
+      .createQueryBuilder('g')
+      .select([
+        'g.id',
+        'g.user_id',
+        'g.transmision_id',
+        'g.camara_nombre',
+        'g.nombre_archivo',
+        'g.duracion_segundos',
+        'g.tamanio_bytes',
+        'g.subido_drive',
+        'g.creado_en',
+      ])
+      .where('g.creado_en >= :inicio AND g.creado_en <= :fin', {
+        inicio: `${fecha} 00:00:00`,
+        fin: `${fecha} 23:59:59`,
+      })
+      .orderBy('g.creado_en', 'ASC');
+
+    if (transmisionId) {
+      qb.andWhere('g.transmision_id = :transmisionId', { transmisionId });
+    }
+    return qb.getMany();
+  }
+
   /**
    * Verifica si un video local ya cuenta con respaldo confirmado en Google Drive (subido_drive = 1)
    * antes de permitir que DvrCleanerService lo elimine del disco local.

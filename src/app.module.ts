@@ -15,6 +15,10 @@ import { RecordingService } from './recording/recording.service';
 import { DvrCleanerService } from './recording/dvr-cleaner.service';
 import { GoogleDriveModule } from './google-drive/google-drive.module';
 import { DvrUploaderService } from './recording/dvr-uploader.service';
+import { EdgeUploadService } from './recording/edge-upload.service';
+import { EdgeUploadController } from './recording/edge-upload.controller';
+import { DvrAuditService } from './recording/dvr-audit.service';
+import { DvrHealthController } from './recording/dvr-health.controller';
 
 // Nueva capa: entidades TypeORM
 import { Usuario } from './usuarios/entities/usuario.entity';
@@ -68,8 +72,8 @@ import { SeedService } from './seed/seed.service';
       },
     }),
 
-    // Repositorio del SeedService (necesita acceso a Usuario)
-    TypeOrmModule.forFeature([Usuario]),
+    // Repositorio del SeedService y DvrAuditService
+    TypeOrmModule.forFeature([Usuario, Log]),
 
     // Módulos de auth y usuarios
     AuthModule,
@@ -85,7 +89,7 @@ import { SeedService } from './seed/seed.service';
     GeminiModule,
     PostprocesoModule,
   ],
-  controllers: [AppController, OnvifController],
+  controllers: [AppController, OnvifController, EdgeUploadController, DvrHealthController],
   providers: [
     AppService,
     MediasoupService,
@@ -93,6 +97,8 @@ import { SeedService } from './seed/seed.service';
     SignalingGateway,
     DvrCleanerService,
     DvrUploaderService,
+    EdgeUploadService,
+    DvrAuditService,
     SeedService,      // ← crea el admin inicial al arrancar
   ],
 })

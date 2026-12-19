@@ -44,6 +44,24 @@ interface RecordingSession {
   lastFileGrowthAt: number;
 }
 
+export interface RecordingSessionDiagnostic {
+  streamerId: string;
+  generation: number;
+  startedAt: number;
+  uptimeSec: number;
+  paused: boolean;
+  rotating: boolean;
+  videoOnly: boolean;
+  hasAudio: boolean;
+  lastFileName: string | null;
+  lastFileSizeBytes: number;
+  lastFileGrowthAgoSec: number;
+  videoRtpIdleSec: number | null;
+  videoPacketCount: number;
+  videoReanchorCount: number;
+  audioRtpIdleSec: number | null;
+}
+
 @Injectable()
 export class RecordingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RecordingService.name);
@@ -83,6 +101,11 @@ export class RecordingService implements OnModuleInit, OnModuleDestroy {
   })();
   private readonly HANDOFF_CONFIRM_TIMEOUT_MS = 12_000;
   private readonly HANDOFF_MIN_BYTES = 32 * 1024; // 32 KB confirmados en disco
+  private readonly SEGMENT_TIME_SEC = Math.max(
+    60,
+    Number(process.env.DVR_SEGMENT_TIME_SEC || 900), // Confirmado: 15 minutos (900s) alineados al reloj
+  );
+  private rotationSuccessCount = 0;
 
   public onRecordingStoppedUnexpectedly?: (
     streamerId: string,
@@ -182,6 +205,35 @@ export class RecordingService implements OnModuleInit, OnModuleDestroy {
     if (this.activeSessions.has(streamerId)) count++;
     if (this.standbySessions.has(streamerId)) count++;
     return count;
+  }
+
+  public getRotationSuccessCount(): number {
+    return this.rotationSuccessCount;
+  }
+
+  public getSessionDiagnostic(streamerId: string): RecordingSessionDiagnostic | null {
+    const session = this.activeSessions.get(streamerId);
+    if (!session) return null;
+    const now = Date.now();
+    const videoStats = session.proxies.get('video')?.getStats();
+    const audioStats = session.proxies.get('audio')?.getStats();
+    return {
+      streamerId,
+      generation: session.generation,
+      startedAt: session.startedAt,
+      uptimeSec: Math.max(0, Math.floor((now - session.startedAt) / 1000)),
+      paused: session.paused,
+      rotating: this.rotatingStreamers.has(streamerId),
+      videoOnly: session.videoOnly,
+      hasAudio: session.hasAudio,
+      lastFileName: session.lastObservedFilePath ? path.basename(session.lastObservedFilePath) : null,
+      lastFileSizeBytes: session.lastObservedFileSize,
+      lastFileGrowthAgoSec: Math.max(0, Math.floor((now - session.lastFileGrowthAt) / 1000)),
+      videoRtpIdleSec: videoStats ? Math.floor(videoStats.idleMs / 1000) : null,
+      videoPacketCount: videoStats?.packetCount ?? 0,
+      videoReanchorCount: videoStats?.reanchorCount ?? 0,
+      audioRtpIdleSec: audioStats ? Math.floor(audioStats.idleMs / 1000) : null,
+    };
   }
 
   /**
@@ -676,7 +728,8 @@ export class RecordingService implements OnModuleInit, OnModuleDestroy {
         '-strict', 'experimental',
         '-max_muxing_queue_size', '4096',
         '-f', 'segment',
-        '-segment_time', '900', // 15 minutos en segundos
+        '-segment_time', String(this.SEGMENT_TIME_SEC), // 15 minutos por defecto
+        '-segment_atclocktime', '1', // Cortes alineados al reloj (:00, :15, :30, :45)
         '-segment_format', 'mp4',
         '-segment_format_options', 'movflags=frag_keyframe+empty_moov+default_base_moof',
         '-reset_timestamps', '1',
@@ -867,6 +920,7 @@ export class RecordingService implements OnModuleInit, OnModuleDestroy {
         // Detener limpiamente la sesión anterior tras el solapamiento confirmado
         oldSession.intentionalStop = true;
         await this.stopSession(oldSession);
+        this.rotationSuccessCount++;
 
         this.logger.log(
           `[Make-Before-Break] Relevo completado sin cortes para ${streamerId} (g${oldSession.generation} -> g${newSession.generation}, ${Math.round(confirmResult.size / 1024)} KB escritos, motivo: ${reason})`,
@@ -1034,10 +1088,24 @@ export class RecordingService implements OnModuleInit, OnModuleDestroy {
         const files = this.listStreamerMp4Stats(session.dirPath, streamerId);
         const newest = files[0];
         if (newest) {
-          if (newest.filePath !== session.lastObservedFilePath || newest.size > session.lastObservedFileSize) {
+          const prevFilePath = session.lastObservedFilePath;
+          if (newest.filePath !== prevFilePath || newest.size > session.lastObservedFileSize) {
             session.lastObservedFilePath = newest.filePath;
             session.lastObservedFileSize = newest.size;
             session.lastFileGrowthAt = now;
+
+            // Indexación por evento (Fase 4): si FFmpeg abrió un nuevo segmento de 15 min,
+            // el segmento anterior acaba de cerrarse -> indexarlo en ~2s sin esperar al cron de 5 min.
+            if (prevFilePath && newest.filePath !== prevFilePath) {
+              this.logger.log(
+                `[DVR Segment] Nuevo segmento detectado para ${streamerId} (${newest.fileName}). Indexando segmento cerrado previo...`,
+              );
+              setTimeout(() => {
+                void this.dvrUploaderService.processAllImmediate(streamerId).catch((e) =>
+                  this.logger.error(`Error en indexación por rotación de segmento (${streamerId}): ${e.message}`),
+                );
+              }, 2000);
+            }
           }
         }
 

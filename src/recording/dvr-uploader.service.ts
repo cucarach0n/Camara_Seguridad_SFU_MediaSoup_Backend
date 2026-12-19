@@ -159,7 +159,7 @@ export class DvrUploaderService implements OnApplicationBootstrap {
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name === 'snapshots' || entry.name === 'imagenes') continue;
+        if (entry.name.startsWith('.') || entry.name === 'snapshots' || entry.name === 'imagenes') continue;
         this.collectVideoFiles(fullPath, acc);
       } else if (entry.isFile()) {
         const name = entry.name;

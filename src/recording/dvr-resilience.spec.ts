@@ -5,6 +5,7 @@ import * as path from 'path';
 import { RtpProxy } from './rtp-proxy';
 import { DvrCleanerService } from './dvr-cleaner.service';
 import { RecordingService } from './recording.service';
+import { computeContinuityForIntervals } from './dvr-audit.service';
 
 function makeRtpPacket(pt: number, seq: number, ts: number, ssrc: number): Buffer {
   const buf = Buffer.alloc(16);
@@ -261,6 +262,42 @@ describe('DVR Resilience (Fase 1 + Fase 2)', () => {
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe('DvrAuditService (Fase 4: Unión de intervalos SLA y huecos)', () => {
+    it('fusiona solapamientos de Make-Before-Break sin inflar SLA y detecta huecos reales descontando DVR OFF', () => {
+      const base = new Date('2026-12-19T00:00:00').getTime();
+      const min = 60 * 1000;
+
+      // 00:00-00:15, 00:14:55-00:30 (solapamiento 5s por Make-Before-Break),
+      // hueco real de 2 min (00:30-00:32),
+      // 00:32-00:45,
+      // apagado manual DVR OFF (00:45-01:00) -> NO debe contarse como hueco ni penalizar SLA
+      const clips = [
+        { startMs: base, endMs: base + 15 * min },
+        { startMs: base + 15 * min - 5000, endMs: base + 30 * min },
+        { startMs: base + 32 * min, endMs: base + 45 * min },
+      ];
+      const offWindows = [{ startMs: base + 45 * min, endMs: base + 60 * min }];
+
+      const res = computeContinuityForIntervals(clips, base, base + 60 * min, {
+        toleranceSec: 15,
+        offWindows,
+        checkTrailingGap: true,
+        trailingGraceSec: 60,
+      });
+
+      // Cubiertos exactos: 30m + 13m = 43m (2580s), sin duplicar los 5s solapados
+      expect(res.coveredSec).toBe(43 * 60);
+      // Esperados: 60m - 15m (DVR OFF) = 45m (2700s)
+      expect(res.expectedSec).toBe(45 * 60);
+      // SLA = 43 / 45 = 95.56% (nunca > 100%)
+      expect(res.slaPercent).toBeCloseTo(95.56, 1);
+      // Solo 1 hueco real (el de 2 min, severidad 'major'); la ventana DVR OFF no genera hueco
+      expect(res.gaps.length).toBe(1);
+      expect(res.gaps[0].durationSec).toBe(120);
+      expect(res.gaps[0].severity).toBe('major');
     });
   });
 });

@@ -73,6 +73,85 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     return false;
   }
 
+  public getConnectedGatewayIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const gw of this.gateways.values()) {
+      ids.add(gw.gatewayId);
+    }
+    return ids;
+  }
+
+  public getCameraLiveStatus(cameraId: string): { isOnline: boolean; isStreamActive: boolean } {
+    const camIdStr = String(cameraId);
+    return {
+      isOnline: Boolean(this.rtspCamerasStatus.get(camIdStr)),
+      isStreamActive: this.rtspStreams.has(camIdStr),
+    };
+  }
+
+  public emitDvrHealthAlert(
+    alert: {
+      severity: 'INFO' | 'WARNING' | 'CRITICAL';
+      type: string;
+      cameraId?: string;
+      cameraName?: string;
+      message: string;
+      timestamp: string;
+      details?: any;
+    },
+    ownerUserId?: number,
+  ) {
+    if (!this.server?.sockets?.sockets) return;
+    for (const s of this.server.sockets.sockets.values()) {
+      if (s.data?.isGateway || !s.data?.user) continue;
+      if (s.data.user.rol === 'ADMIN' || (ownerUserId && s.data.user.id === ownerUserId)) {
+        s.emit('dvr-health-alert', alert);
+      }
+    }
+  }
+
+  private issueGatewayEdgeUploadToken(gatewayId: string, gatewayDbId: number): string {
+    return this.jwtService.sign(
+      {
+        scope: 'gateway-edge-upload',
+        gatewayId,
+        gatewayDbId,
+      },
+      { expiresIn: '12h' },
+    );
+  }
+
+  public async emitDvrCatalogToGateway(gatewayId: string) {
+    try {
+      const gwSockets = [...this.server.sockets.sockets.values()].filter(
+        (s) => s.data?.isGateway && s.data?.gatewayId === gatewayId,
+      );
+      if (gwSockets.length === 0) return;
+
+      const transList = await this.transmisionesService.getList(0, 'ADMIN');
+      const cameras = transList
+        .filter((t) => t.tipo_origen === 'RTSP' && t.gateway?.identificador === gatewayId && t.url_rtsp)
+        .map((t) => ({
+          cameraId: t.id.toString(),
+          transmisionId: t.id,
+          userId: t.user_id,
+          nombre: t.nombre,
+          rtspUrl: t.url_rtsp,
+          grabacion_activa: Number(t.grabacion_activa) === 1,
+          videoResolucion: Number(t.video_resolucion || 1080),
+          videoFps: Number(t.video_fps || 20),
+          videoBitrateKbps: Number(t.video_bitrate_kbps || 2500),
+          videoPreset: t.video_preset || 'veryfast',
+        }));
+
+      for (const s of gwSockets) {
+        s.emit('sync-dvr-catalog', { cameras });
+      }
+    } catch (err) {
+      this.logger.warn(`Error enviando sync-dvr-catalog a ${gatewayId}: ${(err as Error).message}`);
+    }
+  }
+
   private clearGatewayDisconnectTimer(gatewayId: string) {
     const timer = this.gatewayDisconnectTimers.get(gatewayId);
     if (timer) {
@@ -842,12 +921,35 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
   @SubscribeMessage('register-gateway')
   async handleRegisterGateway(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload?: { activeCameraIds?: string[] },
+    @MessageBody() payload?: { activeCameraIds?: string[]; edgeRecordingCameraIds?: string[] },
   ) {
     // Ya validado en WsAuthMiddleware
     const gatewayId = client.data.gatewayId;
+    const gatewayDbId = client.data.gatewayDbId;
     const activeOnGateway = new Set((payload?.activeCameraIds || []).map(String));
-    this.logger.log(`Gateway registrado exitosamente: ${gatewayId} (streams activos en gateway: [${[...activeOnGateway].join(', ')}])`);
+    const edgeOnGateway = Array.isArray(payload?.edgeRecordingCameraIds)
+      ? payload!.edgeRecordingCameraIds.map(String)
+      : [];
+    this.logger.log(
+      `Gateway registrado exitosamente: ${gatewayId} (streams activos: [${[...activeOnGateway].join(', ')}]${edgeOnGateway.length > 0 ? `, Edge Failover activo: [${edgeOnGateway.join(', ')}]` : ''})`,
+    );
+
+    if (edgeOnGateway.length > 0) {
+      this.logsService
+        .info(
+          'DVR_EDGE',
+          `Gateway ${gatewayId} reconectó con grabación local de contingencia activa en cámara(s): ${edgeOnGateway.join(', ')}. Iniciando relevo y sincronización.`,
+          undefined,
+          { gatewayId, edgeCameraIds: edgeOnGateway },
+        )
+        .catch(() => {});
+    }
+
+    // Enviar catálogo DVR actualizado para persistir en MySQL local (camaras_catalogo)
+    void this.emitDvrCatalogToGateway(gatewayId);
+
+    // Emitir token JWT temporal (12h) para sincronización HTTP por bloques de 8 MB
+    const uploadToken = this.issueGatewayEdgeUploadToken(gatewayId, gatewayDbId);
 
     // Si hubo una desconexión temporal del gateway pero el backend seguía vivo:
     // - Si el gateway YA sigue transmitiendo esa cámara (reconexión dentro de la gracia), NO reiniciar nada.
@@ -879,7 +981,17 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       }
     }
 
-    return true;
+    return { ok: true, uploadToken };
+  }
+
+  @SubscribeMessage('refresh-edge-token')
+  handleRefreshEdgeToken(@ConnectedSocket() client: Socket) {
+    if (!client.data?.isGateway || !client.data?.gatewayId || !client.data?.gatewayDbId) {
+      return { error: 'No autorizado' };
+    }
+    return {
+      uploadToken: this.issueGatewayEdgeUploadToken(client.data.gatewayId, client.data.gatewayDbId),
+    };
   }
 
   private mapRtspCameraForClient(t: any) {
@@ -1180,6 +1292,14 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       const transmision = await this.transmisionesService.findByCameraId(cameraId);
       if (transmision) {
         await this.transmisionesService.setGrabacion(parseInt(cameraId), transmision.user_id, 'ADMIN', 0);
+        this.logsService
+          .info('DVR_STATE', `DVR_OFF por detención de transmisión en cámara ${transmision.nombre} (${cameraId})`, String(cameraId), {
+            state: 'OFF',
+          })
+          .catch(() => {});
+        if (transmision.gateway?.identificador) {
+          void this.emitDvrCatalogToGateway(transmision.gateway.identificador);
+        }
       }
     } catch(e) {
       this.logger.error(`Error apagando DVR: ${e.message}`);
@@ -1234,9 +1354,21 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         throw new Error('No tienes permiso');
       }
 
-      // 1. Actualizar DB
+      // 1. Actualizar DB y registrar transición para el auditor de continuidad (Fase 4)
       const estado = state ? 1 : 0;
       await this.transmisionesService.setGrabacion(parseInt(cameraId), client.data.user.id, client.data.user.rol, estado);
+      this.logsService
+        .info(
+          'DVR_STATE',
+          state ? `DVR_ON manual para cámara ${transmision.nombre} (${cameraId})` : `DVR_OFF manual para cámara ${transmision.nombre} (${cameraId})`,
+          String(cameraId),
+          { state: state ? 'ON' : 'OFF', userId: client.data.user.id },
+        )
+        .catch(() => {});
+
+      if (transmision.gateway?.identificador) {
+        void this.emitDvrCatalogToGateway(transmision.gateway.identificador);
+      }
 
       // 2. Aplicar dinámicamente si el stream está vivo
       const stream = this.rtspStreams.get(cameraId);

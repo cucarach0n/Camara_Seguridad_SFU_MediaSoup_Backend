@@ -102,6 +102,7 @@ export class DvrCleanerService {
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
+        if (entry.name.startsWith('.')) continue;
         const isImgDir = inImagesFolder || entry.name === 'imagenes' || entry.name === 'snapshots';
         await this.cleanDirectoryRecursive(
           fullPath,
@@ -265,7 +266,7 @@ export class DvrCleanerService {
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name === 'imagenes' || entry.name === 'snapshots') continue;
+        if (entry.name.startsWith('.') || entry.name === 'imagenes' || entry.name === 'snapshots') continue;
         this.collectAllVideos(fullPath, acc, protectedFiles, now);
       } else if (entry.isFile() && this.isVideoFileName(entry.name)) {
         if (protectedFiles.has(path.resolve(fullPath))) continue;
