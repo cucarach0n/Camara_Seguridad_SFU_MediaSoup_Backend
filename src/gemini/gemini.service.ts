@@ -1051,4 +1051,60 @@ Reglas estrictas:
       byType,
     };
   }
+
+  /**
+   * Fase 3 de Métricas: interpreta un resumen agregado JSON de actividad y predicción
+   * con bajo consumo de tokens (~450 tokens) respetando el tope mensual PEN.
+   */
+  async interpretarMetricas(payload: Record<string, any>, userId: number) {
+    const guard = await this.checkBudgetGuard('resumen_diario');
+    if (!guard.allowed) {
+      throw new ServiceUnavailableException(guard.reason);
+    }
+
+    const prompt = `Eres un analista de seguridad y operaciones de un sistema NVR con cámaras IP e IA.
+Analiza el siguiente resumen estadístico y pronóstico para mañana (formato JSON):
+${JSON.stringify(payload)}
+
+Redacta en español un informe ejecutivo breve y accionable (máximo 230 palabras) usando viñetas Markdown claras:
+1. **Patrón de actividad observado:** tendencia general, hora pico histórica y comportamiento semanal.
+2. **Pronóstico para mañana:** franja pico esperada, volumen estimado y nivel de confianza del modelo.
+3. **Anomalías y calibración recomendada:** comenta anomalías del día si existen, y menciona cámaras con alta tasa de falsas alarmas o alto consumo de almacenamiento/IA si aplica.
+4. **Recomendaciones operativas concretas** (1 a 3 acciones prácticas).
+No inventes cifras que no estén en el JSON.`;
+
+    const start = Date.now();
+    const response = await this.ai!.models.generateContent({
+      model: this.modelDeep,
+      contents: prompt,
+      config: {
+        temperature: 0.3,
+        maxOutputTokens: 650,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      },
+    });
+
+    const latenciaMs = Date.now() - start;
+    const tokensIn = Number(response.usageMetadata?.promptTokenCount || 0);
+    const tokensOut = Number(response.usageMetadata?.candidatesTokenCount || 0);
+
+    const cost = await this.logUsage({
+      userId,
+      deteccionId: null,
+      tipo: 'resumen_diario',
+      modelo: this.modelDeep,
+      tokensIn,
+      tokensOut,
+      latenciaMs,
+    });
+
+    return {
+      interpretacion: (response.text || '').trim() || 'No se pudo generar la interpretación.',
+      modelo: this.modelDeep,
+      costo_pen: Number(cost.costoPen.toFixed(4)),
+      tokens_in: tokensIn,
+      tokens_out: tokensOut,
+      latencia_ms: latenciaMs,
+    };
+  }
 }

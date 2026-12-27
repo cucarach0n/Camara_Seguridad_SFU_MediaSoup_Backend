@@ -19,6 +19,8 @@ import { EdgeUploadService } from './recording/edge-upload.service';
 import { EdgeUploadController } from './recording/edge-upload.controller';
 import { DvrAuditService } from './recording/dvr-audit.service';
 import { DvrHealthController } from './recording/dvr-health.controller';
+import { MetricasService } from './metricas/metricas.service';
+import { MetricasController } from './metricas/metricas.controller';
 
 // Nueva capa: entidades TypeORM
 import { Usuario } from './usuarios/entities/usuario.entity';
@@ -72,8 +74,8 @@ import { SeedService } from './seed/seed.service';
       },
     }),
 
-    // Repositorio del SeedService y DvrAuditService
-    TypeOrmModule.forFeature([Usuario, Log]),
+    // Repositorios del SeedService, DvrAuditService y MetricasService
+    TypeOrmModule.forFeature([Usuario, Log, DeteccionIa, Grabacion, Transmision, GeminiUsoLog, PostprocesoJob]),
 
     // Módulos de auth y usuarios
     AuthModule,
@@ -89,7 +91,7 @@ import { SeedService } from './seed/seed.service';
     GeminiModule,
     PostprocesoModule,
   ],
-  controllers: [AppController, OnvifController, EdgeUploadController, DvrHealthController],
+  controllers: [AppController, OnvifController, EdgeUploadController, DvrHealthController, MetricasController],
   providers: [
     AppService,
     MediasoupService,
@@ -99,6 +101,7 @@ import { SeedService } from './seed/seed.service';
     DvrUploaderService,
     EdgeUploadService,
     DvrAuditService,
+    MetricasService,
     SeedService,      // ← crea el admin inicial al arrancar
   ],
 })
