@@ -21,6 +21,9 @@ import { DvrAuditService } from './recording/dvr-audit.service';
 import { DvrHealthController } from './recording/dvr-health.controller';
 import { MetricasService } from './metricas/metricas.service';
 import { MetricasController } from './metricas/metricas.controller';
+import { TelegramService } from './telegram/telegram.service';
+import { TelegramBotService } from './telegram/telegram-bot.service';
+import { TelegramController } from './telegram/telegram.controller';
 
 // Nueva capa: entidades TypeORM
 import { Usuario } from './usuarios/entities/usuario.entity';
@@ -31,6 +34,7 @@ import { Log } from './logs/entities/log.entity';
 import { DeteccionIa } from './detecciones/entities/deteccion-ia.entity';
 import { GeminiUsoLog } from './gemini/entities/gemini-uso-log.entity';
 import { PostprocesoJob } from './postproceso/entities/postproceso-job.entity';
+import { TelegramSuscripcion } from './telegram/entities/telegram-suscripcion.entity';
 
 // Nueva capa: módulos de autenticación y gobernanza
 import { AuthModule } from './auth/auth.module';
@@ -66,7 +70,7 @@ import { SeedService } from './seed/seed.service';
       username: process.env.DB_USER || 'root',
       password: process.env.DB_PASS || '',
       database: process.env.DB_NAME || 'SCSSOPORGRAM',
-      entities: [Usuario, Gateway, Transmision, Grabacion, Log, DeteccionIa, GeminiUsoLog, PostprocesoJob],
+      entities: [Usuario, Gateway, Transmision, Grabacion, Log, DeteccionIa, GeminiUsoLog, PostprocesoJob, TelegramSuscripcion],
       synchronize: false,
       timezone: 'local',
       extra: {
@@ -74,8 +78,8 @@ import { SeedService } from './seed/seed.service';
       },
     }),
 
-    // Repositorios del SeedService, DvrAuditService y MetricasService
-    TypeOrmModule.forFeature([Usuario, Log, DeteccionIa, Grabacion, Transmision, GeminiUsoLog, PostprocesoJob]),
+    // Repositorios del SeedService, DvrAuditService, MetricasService y Telegram
+    TypeOrmModule.forFeature([Usuario, Log, DeteccionIa, Grabacion, Transmision, GeminiUsoLog, PostprocesoJob, TelegramSuscripcion]),
 
     // Módulos de auth y usuarios
     AuthModule,
@@ -91,7 +95,7 @@ import { SeedService } from './seed/seed.service';
     GeminiModule,
     PostprocesoModule,
   ],
-  controllers: [AppController, OnvifController, EdgeUploadController, DvrHealthController, MetricasController],
+  controllers: [AppController, OnvifController, EdgeUploadController, DvrHealthController, MetricasController, TelegramController],
   providers: [
     AppService,
     MediasoupService,
@@ -102,6 +106,8 @@ import { SeedService } from './seed/seed.service';
     EdgeUploadService,
     DvrAuditService,
     MetricasService,
+    TelegramService,
+    TelegramBotService,
     SeedService,      // ← crea el admin inicial al arrancar
   ],
 })

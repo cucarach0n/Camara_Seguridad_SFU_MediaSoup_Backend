@@ -16,6 +16,40 @@ export class SeedService implements OnApplicationBootstrap {
   async onApplicationBootstrap() {
     await this.seedAdmin();
     await this.ensurePerformanceIndexes();
+    await this.ensureTelegramTable();
+  }
+
+  private async ensureTelegramTable() {
+    try {
+      await this.usuariosRepo.manager.query(`
+        CREATE TABLE IF NOT EXISTS telegram_suscripciones (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          user_id INT NOT NULL UNIQUE,
+          chat_id VARCHAR(64) NULL UNIQUE,
+          telegram_username VARCHAR(100) NULL,
+          telegram_first_name VARCHAR(100) NULL,
+          habilitado TINYINT(1) NOT NULL DEFAULT 1,
+          categorias VARCHAR(120) NOT NULL DEFAULT 'persona',
+          alertar_movimiento_onvif TINYINT(1) NOT NULL DEFAULT 0,
+          esperar_gemini TINYINT(1) NOT NULL DEFAULT 1,
+          dibujar_bbox TINYINT(1) NOT NULL DEFAULT 1,
+          confianza_min DECIMAL(3,2) NOT NULL DEFAULT 0.60,
+          cooldown_seg INT NOT NULL DEFAULT 45,
+          camaras_silenciadas_json TEXT NULL,
+          silenciado_hasta DATETIME NULL,
+          link_code VARCHAR(12) NULL,
+          link_code_expires_at DATETIME NULL,
+          vinculado_en DATETIME NULL,
+          actualizado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          CONSTRAINT fk_tg_susc_user FOREIGN KEY (user_id) REFERENCES usuarios(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      `);
+      this.logger.log('Tabla telegram_suscripciones verificada/creada.');
+    } catch (err) {
+      this.logger.warn(
+        `No se pudo verificar/crear tabla telegram_suscripciones: ${(err as Error).message}`,
+      );
+    }
   }
 
   private async ensurePerformanceIndexes() {

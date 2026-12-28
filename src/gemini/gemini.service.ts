@@ -1107,4 +1107,84 @@ No inventes cifras que no estén en el JSON.`;
       latencia_ms: latenciaMs,
     };
   }
+
+  /**
+   * Analiza bajo demanda un snapshot JPEG en vivo (por ejemplo desde Telegram /captura).
+   */
+  async analizarSnapshotEnVivo(jpegBuffer: Buffer, cameraName: string, userId: number) {
+    const guard = await this.checkBudgetGuard('analisis_profundo');
+    if (!guard.allowed) {
+      throw new ServiceUnavailableException(guard.reason);
+    }
+
+    const optimized = await sharp(jpegBuffer)
+      .resize({ width: 1024, withoutEnlargement: true })
+      .jpeg({ quality: 82 })
+      .toBuffer();
+
+    const prompt = `Eres un analista de seguridad de videovigilancia. Describe brevemente lo que ves en esta captura en vivo de la cámara "${cameraName}".
+Responde en español únicamente en formato JSON válido con las claves:
+- "resumen": frase corta y clara (máx. 140 caracteres)
+- "detalle": descripción breve de personas, vehículos, objetos relevantes o actividad inusual (máx. 300 caracteres)
+- "riesgo": uno de "bajo", "medio", "alto" o "critico"
+- "personasDetectadas": entero con la cantidad aproximada de personas visibles`;
+
+    const start = Date.now();
+    const response = await this.ai!.models.generateContent({
+      model: this.modelDeep,
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: 'image/jpeg', data: optimized.toString('base64') } },
+          ],
+        },
+      ],
+      config: {
+        temperature: 0.2,
+        maxOutputTokens: 350,
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      },
+    });
+
+    const latenciaMs = Date.now() - start;
+    const tokensIn = Number(response.usageMetadata?.promptTokenCount || 0);
+    const tokensOut = Number(response.usageMetadata?.candidatesTokenCount || 0);
+
+    const cost = await this.logUsage({
+      userId,
+      deteccionId: null,
+      tipo: 'analisis_profundo',
+      modelo: this.modelDeep,
+      tokensIn,
+      tokensOut,
+      latenciaMs,
+    });
+
+    let parsed: any = {};
+    try {
+      parsed = JSON.parse((response.text || '{}').trim());
+    } catch {
+      parsed = {
+        resumen: (response.text || '').trim().slice(0, 140) || 'Análisis completado',
+        detalle: '',
+        riesgo: 'bajo',
+        personasDetectadas: 0,
+      };
+    }
+
+    const validRisks = new Set(['bajo', 'medio', 'alto', 'critico']);
+    const riesgo = validRisks.has(parsed.riesgo) ? parsed.riesgo : 'bajo';
+
+    return {
+      resumen: String(parsed.resumen || 'Sin observaciones relevantes').trim(),
+      detalle: String(parsed.detalle || '').trim(),
+      riesgo,
+      personasDetectadas: Math.max(0, Number(parsed.personasDetectadas) || 0),
+      modelo: this.modelDeep,
+      costoPen: Number(cost.costoPen.toFixed(4)),
+    };
+  }
 }

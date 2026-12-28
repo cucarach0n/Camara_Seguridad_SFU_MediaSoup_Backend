@@ -11,6 +11,7 @@ import { Log } from '../logs/entities/log.entity';
 import { RecordingService } from './recording.service';
 import { EdgeUploadService } from './edge-upload.service';
 import { SignalingGateway } from '../signaling/signaling.gateway';
+import { TelegramService } from '../telegram/telegram.service';
 import { formatDateFolder, getRecordingsRoot } from './storage-path.util';
 
 export interface ContinuityInterval {
@@ -190,12 +191,13 @@ export class DvrAuditService {
     private readonly edgeUploadService: EdgeUploadService,
     @Inject(forwardRef(() => SignalingGateway))
     private readonly signalingGateway: SignalingGateway,
+    private readonly telegramService: TelegramService,
     @InjectRepository(Log)
     private readonly logsRepo: Repository<Log>,
   ) {}
 
   public isTelegramConfigured(): boolean {
-    return Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim() && (process.env.TELEGRAM_CHAT_ID || '').trim());
+    return this.telegramService.isConfigured() && Boolean(this.telegramService.getDefaultChatId());
   }
 
   public getDiskHealth(): {
@@ -487,58 +489,15 @@ export class DvrAuditService {
       params.ownerUserId,
     );
 
-    // 3. Despachar por Telegram Bot si está configurado en .env
-    const sentTelegram = await this.sendTelegramMessage(params.severity, params.type, params.message, params.cameraName);
+    // 3. Despachar por Telegram Bot centralizado (fallback global .env + dueño vinculado si aplica)
+    const sentTelegram = await this.telegramService.sendSystemAlert(
+      params.severity,
+      params.type,
+      params.message,
+      params.cameraName,
+      params.ownerUserId,
+    );
     return { sentTelegram, throttled: false };
-  }
-
-  private async sendTelegramMessage(
-    severity: 'INFO' | 'WARNING' | 'CRITICAL',
-    type: string,
-    message: string,
-    cameraName?: string,
-  ): Promise<boolean> {
-    const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-    const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
-    if (!token || !chatId) return false;
-
-    const icon = severity === 'CRITICAL' ? '🚨' : severity === 'WARNING' ? '⚠️' : 'ℹ️';
-    const lines = [
-      `${icon} <b>[DVR ${severity}] ${type}</b>`,
-      cameraName ? `📹 Cámara: <b>${this.escapeHtml(cameraName)}</b>` : null,
-      this.escapeHtml(message),
-      `🕒 ${new Date().toLocaleString()}`,
-    ].filter(Boolean);
-
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: lines.join('\n'),
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        this.logger.warn(`Telegram Bot respondió HTTP ${res.status}: ${body.slice(0, 200)}`);
-        return false;
-      }
-      return true;
-    } catch (err) {
-      this.logger.warn(`Error enviando alerta a Telegram Bot: ${(err as Error).message}`);
-      return false;
-    }
-  }
-
-  private escapeHtml(str: string): string {
-    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
   /**

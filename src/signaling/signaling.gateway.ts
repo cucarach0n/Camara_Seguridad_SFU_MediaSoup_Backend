@@ -24,6 +24,7 @@ import { LogsService } from '../logs/logs.service';
 import { DeteccionesService } from '../detecciones/detecciones.service';
 import type { IncomingAiDetectionPayload } from '../detecciones/detecciones.service';
 import { GeminiService } from '../gemini/gemini.service';
+import { TelegramService } from '../telegram/telegram.service';
 
 @WebSocketGateway({
   cors: true,
@@ -471,6 +472,7 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
     private logsService: LogsService,
     private deteccionesService: DeteccionesService,
     private geminiService: GeminiService,
+    private telegramService: TelegramService,
   ) {}
 
   afterInit(server: Server) {
@@ -486,8 +488,9 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
       await this.broadcastCameras();
     };
 
-    // Retransmitir en vivo al frontend cuando Gemini enriquece una detección IA
+    // Retransmitir en vivo al frontend y al pipeline Telegram cuando Gemini enriquece una detección IA
     this.geminiService.onDetectionEnriched = (enriched) => {
+      void this.telegramService.handleGeminiEnriched(enriched);
       for (const s of this.server.sockets.sockets.values()) {
         if (s.data?.isGateway || !s.data?.user) continue;
         if (s.data.user.rol === 'ADMIN' || s.data.user.id === enriched.userId) {
@@ -1792,6 +1795,13 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         data.cameraId,
       );
 
+      void this.telegramService.handleOnvifMotion({
+        userId: transmision.user_id,
+        cameraId: String(transmision.id),
+        cameraName: transmision.nombre,
+        timestamp: data.timestamp,
+      });
+
       for (const s of this.server.sockets.sockets.values()) {
         if (s.data?.isGateway || !s.data?.user) continue;
         if (s.data.user.rol === 'ADMIN' || s.data.user.id === transmision.user_id) {
@@ -1840,6 +1850,22 @@ export class SignalingGateway implements OnGatewayConnection, OnGatewayDisconnec
         if (Number(transmision.gemini_habilitado) === 1 && saved.snapshot_ruta) {
           this.geminiService.enqueueAutoAnalysis(Number(saved.id), String(transmision.id), transmision.user_id);
         }
+
+        // Despachar al pipeline inteligente de Telegram (espera a Gemini si aplica + BBox SVG)
+        void this.telegramService.handleIncomingAiDetection({
+          deteccionId: Number(saved.id),
+          userId: transmision.user_id,
+          cameraId: String(transmision.id),
+          cameraName: transmision.nombre,
+          label: data.label,
+          category: data.category,
+          confidence: Number(data.confidence),
+          count: data.count,
+          bboxes: Array.isArray(data.bboxes) ? data.bboxes : [],
+          snapshotRuta: saved.snapshot_ruta,
+          geminiEnabled: Number(transmision.gemini_habilitado) === 1,
+          detectedAt: data.detectedAt,
+        });
 
         for (const s of this.server.sockets.sockets.values()) {
           if (s.data?.isGateway || !s.data?.user) continue;

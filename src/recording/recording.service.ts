@@ -4,6 +4,8 @@ import { types } from 'mediasoup';
 const ffmpeg = require('fluent-ffmpeg');
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
+import { spawn } from 'child_process';
 import { GrabacionesService } from '../grabaciones/grabaciones.service';
 import { TransmisionesService } from '../transmisiones/transmisiones.service';
 import { DvrUploaderService } from './dvr-uploader.service';
@@ -1306,6 +1308,140 @@ export class RecordingService implements OnModuleInit, OnModuleDestroy {
     session.paused = true;
     this.closeSessionMediaResources(session);
     // IMPORTANTE: NO matamos a ffmpegProc ni cerramos proxies/puertos para permitir reanudación sin corte.
+  }
+
+  /**
+   * Nivel 4 de /captura: extrae el último frame del segmento MP4 activo en Cloud DVR.
+   */
+  async extractLatestDvrFrame(cameraId: string, timeoutMs = 6000): Promise<Buffer | null> {
+    const streamerId = cameraId.startsWith('rtsp-') ? cameraId : `rtsp-${cameraId}`;
+    const session = this.activeSessions.get(streamerId);
+    const filePath = session?.lastObservedFilePath;
+    if (!filePath) return null;
+
+    const stat = await fs.promises.stat(filePath).catch(() => null);
+    if (!stat || stat.size < 10_000) return null;
+
+    return new Promise<Buffer | null>((resolve) => {
+      const chunks: Buffer[] = [];
+      let settled = false;
+      const args = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-sseof',
+        '-2',
+        '-i',
+        filePath,
+        '-frames:v',
+        '1',
+        '-q:v',
+        '3',
+        '-f',
+        'image2',
+        'pipe:1',
+      ];
+      const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'ignore'] });
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          proc.kill('SIGKILL');
+        } catch {}
+        resolve(null);
+      }, timeoutMs);
+
+      proc.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+      proc.on('error', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      });
+      proc.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const buf = Buffer.concat(chunks);
+        resolve(code === 0 && buf.length > 100 ? buf : null);
+      });
+    });
+  }
+
+  /**
+   * Fallback de /clip: recorta los últimos `durationSec` segundos del segmento MP4 activo en Cloud DVR.
+   */
+  async extractLatestDvrClip(cameraId: string, durationSec = 8, timeoutMs = 15000): Promise<Buffer | null> {
+    const streamerId = cameraId.startsWith('rtsp-') ? cameraId : `rtsp-${cameraId}`;
+    const session = this.activeSessions.get(streamerId);
+    const filePath = session?.lastObservedFilePath;
+    if (!filePath) return null;
+
+    const stat = await fs.promises.stat(filePath).catch(() => null);
+    if (!stat || stat.size < 50_000) return null;
+
+    const dur = Math.max(3, Math.min(15, Math.round(Number(durationSec) || 8)));
+    const tmpPath = path.join(os.tmpdir(), `dvr_clip_${streamerId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp4`);
+
+    try {
+      const ok = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const args = [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-sseof',
+          `-${dur}`,
+          '-i',
+          filePath,
+          '-t',
+          String(dur),
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          '28',
+          '-vf',
+          "scale='min(960,iw)':-2",
+          '-an',
+          '-movflags',
+          '+faststart',
+          '-y',
+          tmpPath,
+        ];
+        const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'ignore'] });
+
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try {
+            proc.kill('SIGKILL');
+          } catch {}
+          resolve(false);
+        }, timeoutMs);
+
+        proc.on('error', () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        });
+        proc.on('close', (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(code === 0);
+        });
+      });
+
+      if (!ok) return null;
+      const buf = await fs.promises.readFile(tmpPath).catch(() => null);
+      return buf && buf.length > 1024 ? buf : null;
+    } finally {
+      await fs.promises.unlink(tmpPath).catch(() => {});
+    }
   }
 
   async onModuleDestroy() {
